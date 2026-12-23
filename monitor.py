@@ -75,11 +75,13 @@ async def rss_loop(store, site, interval, client):
         try:
             r = await client.get(url, headers=headers, follow_redirects=True)
             if r.status_code == 304:
+                store.health("RSS "+site,True,"HTTP 304")
                 delay = interval
             elif r.status_code in (403, 429, 503):
                 retry = r.headers.get("Retry-After", "")
                 delay = max(300, min(7200, delay * 2), int(retry) if retry.isdigit() else 0)
                 log.warning("RSS %s HTTP %s; retry in %ss", site, r.status_code, delay)
+                store.health("RSS "+site,False,f"HTTP {r.status_code}")
             else:
                 r.raise_for_status()
                 parsed = parse_rss(r.content)
@@ -87,6 +89,7 @@ async def rss_loop(store, site, interval, client):
                 entries = [e for x in parsed.entries if (e := rss_entry(x)) and topic(e.url)[0] == site]
                 if not entries:
                     log.warning("RSS %s no recognized topics; treating as unknown",site)
+                    store.health("RSS "+site,False,"无有效帖子")
                 else:
                     for e in reversed(entries):
                         store.ingest(e, baseline=first)
@@ -94,10 +97,12 @@ async def rss_loop(store, site, interval, client):
                     if "etag" in r.headers: headers["If-None-Match"] = r.headers["etag"]
                     if "last-modified" in r.headers: headers["If-Modified-Since"] = r.headers["last-modified"]
                     log.info("RSS %s OK: %d entries",site,len(entries))
+                    store.health("RSS "+site,True,"HTTP 200")
                 delay = interval
         except Exception as e:
             delay = min(3600, max(interval, delay * 2))
             log.warning("RSS %s failed (%s); retry in %ss", site, type(e).__name__, delay)
+            store.health("RSS "+site,False,type(e).__name__)
         await asyncio.sleep(delay)
 
 async def tg_loop(store, interval, limit, on_ready=None):
@@ -153,6 +158,7 @@ async def tg_loop(store, interval, limit, on_ready=None):
                         for msg in messages:
                             await ingest(msg,site)
                             store.set(key,msg.id)
+                    store.health("TG "+site,True,"历史对账正常")
                     if len(messages) >= limit:
                         full_batch = True
                         log.warning("TG %s history batch full; continuing catch-up promptly",site)
@@ -160,9 +166,11 @@ async def tg_loop(store, interval, limit, on_ready=None):
                         log.info("TG %s replay checked: %s new messages",site,len(messages))
                 except FloodWaitError as e:
                     log.warning("TG rate limited; waiting %ss",e.seconds)
+                    store.health("TG "+site,False,"FloodWait")
                     await asyncio.sleep(e.seconds+1)
                 except Exception as e:
                     log.warning("TG %s replay failed: %s",site,type(e).__name__)
+                    store.health("TG "+site,False,type(e).__name__)
             await asyncio.sleep(2 if full_batch else interval)
     finally:
         await client.disconnect()
@@ -268,8 +276,10 @@ async def tg_mode_loop(controller,factory):
                 await factory(lambda:setattr(controller,"tg_state","已连接"))
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as e:
                 controller.tg_state="连接失败，等待重试"
+                for site in CHANNELS:
+                    controller.store.health("TG "+site,False,type(e).__name__)
                 raise
         worker=asyncio.create_task(supervise("telegram",attempt))
         try:

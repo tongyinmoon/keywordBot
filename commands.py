@@ -4,8 +4,9 @@ import copy
 import json
 import logging
 import re
+from datetime import datetime, timezone
 
-from core import Rules
+from core import Rules, RULE_FIELDS, rule_key, combo_terms, clip_utf16
 
 log = logging.getLogger(__name__)
 SITES = {"ns":"NS", "nodeseek":"NS", "l":"L", "ld":"L", "linux":"L", "linux.do":"L"}
@@ -14,9 +15,9 @@ FIELDS = {
     "addregex": ("regex", True), "removeregex": ("regex", False),
     "category": ("categories", True), "uncategory": ("categories", False),
     "author": ("authors", True), "unauthor": ("authors", False),
-    "exclude": ("exclude", True), "unexclude": ("exclude", False),
+    "and": ("and", True), "unand": ("and", False), "exclude": ("exclude", True), "unexclude": ("exclude", False),
 }
-LABELS = {"keywords":"关键词", "regex":"正则", "categories":"分区", "authors":"作者", "exclude":"屏蔽词"}
+LABELS = {"keywords":"关键词", "regex":"正则", "categories":"分区", "authors":"作者", "exclude":"屏蔽词", "and":"组合"}
 MENU = [
     ("start","查看使用说明"),("help","命令帮助"),("add","添加关键词"),
     ("remove","删除关键词"),("list","查看订阅规则"),("category","订阅分区"),
@@ -24,7 +25,7 @@ MENU = [
     ("giveaway","抽奖提醒开关"),("addregex","添加正则"),
     ("removeregex","删除正则"),("author","关注作者"),("unauthor","取消作者关注"),
     ("exclude","添加屏蔽词"),("unexclude","取消屏蔽词"),
-    ("mode","切换 RSS / 双源模式"),("pause","暂停论坛提醒"),("resume","恢复论坛提醒"),("reset","恢复配置文件默认规则"),("retryfailed","重试死信"),("status","查看运行状态"),
+    ("and","添加组合条件"),("unand","删除组合条件"),("on","开启单条规则"),("off","关闭单条规则"),("history","近期帖子与命中"),("mode","切换 RSS / 双源模式"),("pause","暂停论坛提醒"),("resume","恢复论坛提醒"),("reset","恢复配置文件默认规则"),("retryfailed","重试死信"),("status","查看运行状态"),
 ]
 HELP = """🤖 ForumWatch 命令
 论坛代码：ns = NodeSeek；l = Linux.do
@@ -42,6 +43,10 @@ HELP = """🤖 ForumWatch 命令
 /unauthor ns 用户名 — 取消作者关注
 /exclude ns 求购 — 屏蔽词
 /unexclude ns 求购 — 移除屏蔽词
+/and ns category:交易 & kw:AT&T — 同时满足（& 两侧留空格）
+/unand ns category:交易 & kw:AT&T — 删除组合
+/off ns kw:家宽 — 暂停单条规则；/on ns kw:家宽 恢复
+/history ns — 最近 10 帖；/history ns matched 仅命中过的帖
 /pause ns — 暂停新提醒
 /resume ns — 恢复新提醒
 /reset ns confirm — 恢复 config.toml 中的 NS 规则
@@ -128,7 +133,8 @@ class CommandManager:
         lines = [f"[{site}] {'⏸ 暂停' if r.get('paused') else '✅ 运行'}"]
         for field,label in LABELS.items():
             values = r.get(field,[])
-            lines.append(label + "：" + ("、".join(values) if values else "无"))
+            disabled=r.get("disabled",{}).get(field,[])
+            lines.append(label + "：" + ("、".join(("⏸ " if rule_key(field,v) in disabled else "")+v for v in values) if values else "无"))
         lines.append("抽奖：" + ("开启" if r.get("giveaways") else "关闭"))
         return "\n".join(lines)
 
@@ -143,6 +149,10 @@ class CommandManager:
             lines.append(f"{row['site']}：接收 {row['total']}，TG {row['tg']}，RSS {row['rss']}，双源 {row['both']}，当前匹配 {row['matched']}，历史命中过 {row['ever_matched']}")
         if not counts: lines.append("尚未接收到帖子")
         lines.append("队列：" + ("，".join(f"{r['state']}={r['n']}" for r in q) if q else "空"))
+        for source,h in self.store.health_status():
+            if source.startswith("TG ") and self.modes and self.modes.mode=="rss": continue
+            stamp=datetime.fromtimestamp(h["last_ok"],timezone.utc).strftime("%m-%d %H:%M UTC") if h.get("last_ok") else "未成功"
+            lines.append(f"{source}：{h['status']}，连续失败 {h['failures']}，最近成功 {stamp}")
         return "\n".join(lines)
 
     def handle(self, text):
@@ -162,10 +172,18 @@ class CommandManager:
         if cmd == "list" and len(parts)==1:
             return self.show("NS")+"\n\n"+self.show("L")
         site = SITES.get(parts[1].casefold()) if len(parts)>=2 else None
+        if site is None and cmd=="retryfailed" and len(parts)>=2 and parts[1].casefold()=="health":
+            if len(parts)!=3 or parts[2].strip().casefold()!="confirm": return "确认重试故障告警：/retryfailed health confirm"
+            return f"已重新排队 {self.store.requeue_dead('HEALTH')} 条故障告警"
         if site is None:
             return "请指定论坛 ns 或 l。发送 /help 查看命令。"
         if cmd=="list":
             return self.show(site)
+        if cmd=="history":
+            arg=parts[2].strip().casefold() if len(parts)==3 else ""
+            if arg not in ("","matched"): return "用法：/history ns [matched]"
+            rows=self.store.history(site,arg=="matched")
+            return "\n\n".join(f"{clip_utf16(p['title'],100)}\n{p['decision']}/{p['delivery']} 命中：{clip_utf16(p['last_match_reason'] or p['reason'] or '-',100)}\n{p['url']}" for p in rows) or "暂无记录"
         if cmd=="categories":
             known = [r[0] for r in self.store.db.execute(
                 "SELECT DISTINCT category FROM posts WHERE site=? AND category<>'' ORDER BY category",(site,))]
@@ -177,6 +195,20 @@ class CommandManager:
             self.save(site,new)
             return f"[{site}] 已{'暂停' if new['paused'] else '恢复'}新提醒。"
         val = parts[2].strip() if len(parts)==3 else ""
+        if cmd in ("on","off"):
+            prefix,sep,value=val.partition(":")
+            field=RULE_FIELDS.get(prefix.casefold()) if sep else None
+            value=value.strip()
+            if not field or not value:
+                return "用法：/off ns kw:家宽（支持 kw/regex/category/author/exclude/and）"
+            key=rule_key(field,value)
+            if not any(rule_key(field,v)==key for v in new.get(field,[])):
+                return "没有找到该规则；先用 /list 查看"
+            disabled=new.setdefault("disabled",{}).setdefault(field,[])
+            if cmd=="off" and key not in disabled: disabled.append(key)
+            if cmd=="on" and key in disabled: disabled.remove(key)
+            self.save(site,new)
+            return f"[{site}] 已{'关闭' if cmd=='off' else '开启'}：{value}"
         if cmd=="reset":
             if val.lower()!="confirm":
                 return f"恢复 {site} 规则会删除你的 Bot 自定义订阅；确认请发送 /reset {site.lower()} confirm"
@@ -203,6 +235,8 @@ class CommandManager:
         field, add = FIELDS[cmd]
         if not val or len(val)>200:
             return "请输入 1–200 字符的规则。"
+        if field=="and" and add and not combo_terms(val):
+            return "组合规则至少两个条件，使用两侧有空格的 &；可用 kw:、category:、author:"
         if field=="regex" and add:
             try: re.compile(val,re.I)
             except re.error: return "正则表达式无效，原规则未修改。"
@@ -215,6 +249,9 @@ class CommandManager:
         else:
             if existing is None: return f"[{site}] 没有找到该{LABELS[field]}。"
             values.remove(existing)
+            disabled=new.get("disabled",{}).get(field,[])
+            key=rule_key(field,existing)
+            if key in disabled: disabled.remove(key)
         new[field]=values
         self.save(site,new)
         return f"[{site}] 已{'添加' if add else '删除'}{LABELS[field]}：{val}"

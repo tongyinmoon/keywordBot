@@ -37,6 +37,10 @@
 | `/removeregex ns AT&T\|Verizon` | 删除正则 |
 | `/author ns 用户名` / `/unauthor ns 用户名` | 订阅 / 取消作者 |
 | `/exclude ns 求购` / `/unexclude ns 求购` | 增删屏蔽词 |
+| `/and ns category:交易 & kw:AT&T` | 添加 AND 组合规则（两侧留空格的 ` & ` 分隔） |
+| `/unand ns category:交易 & kw:AT&T` | 删除组合规则 |
+| `/off ns kw:家宽` / `/on ns kw:家宽` | 单条规则暂停/恢复 |
+| `/history ns` / `/history ns matched` | 最近 10 帖 / 最近 10 条曾命中帖子 |
 | `/pause ns` / `/resume ns` | 暂停 / 恢复新提醒 |
 | `/reset ns confirm` | 丢弃该论坛的 Chat 自定义设置，恢复配置文件规则 |
 | `/retryfailed ns confirm` | 修复投递问题后，重试死信 |
@@ -86,3 +90,10 @@ python -m unittest discover -s tests -v
 - 程序不会自动发帖、回帖、签到或参与抽奖，仅提醒。
 - 个人 session 等于登录凭据，必须保护 Docker state 卷；.env 和 session 均排除在 Git 和镜像之外。只在自己信任的 VPS 上运行，不公开数据目录。日志避免输出带 token 的 URL。Docker 默认非 root，不需要任何入站端口。
 - SQLite 记录默认保留；历史命中为曾至少命中一次的非基线帖子数，与当前匹配数和实际发送数分别统计。旧数据库迁移时依据已保存的决策和投递记录恢复可知历史；早期已丢失的匹配记录不能重建。长期运行请定期备份、检查容量。无需 Redis。
+
+### P0 规则与健康告警
+
+- `/and ns category:交易 & kw:AT&T` 仅在两个条件同时满足时匹配这一条组合。条件支持普通词、`kw:`、`category:`、`author:`；分隔符必须是两侧有空格的 ` & `（AT&T 不拆开）。其他正向规则仍独立 OR 匹配；要仅接收组合结果，请关闭其他正向规则，包含默认关键词、正则及抽奖开关。
+- `/off ns kw:家宽` 暂停已存在的单条规则，`/on ns kw:家宽` 恢复。类型可为 kw、regex、category、author、exclude、and；`/list` 用 ⏸ 标示已暂停规则。删除后重新添加默认启用；不重扫历史。
+- `/history ns` 查看最近十帖，`/history ns matched` 仅看曾命中的帖子；包含判定、最近已知命中原因及投递状态、原帖直链。老数据库自动迁移，可恢复已有原因，而旧版已丢失的原因不可重建。
+- 各 RSS / TG 历史对账源连续失败三次后生成一次持久化故障通知；恢复后通知一次。故障期间退避不变，查 `/status` 看最近成功和失败次数。主动关闭 TG 不算失败；故障告警仍依赖 Telegram Bot API 正常可用，整体进程或网络中断不能保证即时送达。健康告警发送失败可用 `/retryfailed health confirm` 重试。
