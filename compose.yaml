@@ -1,0 +1,19 @@
+services:
+  monitor:
+    build: .
+    env_file: .env
+    volumes:
+      - state:/app/data
+      - ./config.toml:/app/config.toml:ro
+    restart: unless-stopped
+    init: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+volumes:
+  state:
