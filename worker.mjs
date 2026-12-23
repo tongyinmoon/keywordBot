@@ -57,24 +57,32 @@ export function parseFeed(xml,site){
  return Array.from(new Map(rows.map(r=>[r.id,r])).values());
 }
 export function defaultRules(site){return JSON.parse(JSON.stringify(DEFAULTS[site]));}
+const RULE_FIELDS={kw:"keywords",regex:"regex",category:"categories",author:"authors",exclude:"exclude",and:"and"};
+const ruleKey=(field,value)=>field==="regex"?value:lower(value);
+const enabled=(r,field)=>(r[field]||[]).filter(v=>!(r.disabled?.[field]||[]).includes(ruleKey(field,v)));
+function comboTerms(value){
+ const terms=value.trim().split(/\s+&\s+/);
+ if(terms.length<2||terms.some(t=>!t.trim()||(t.includes(":")&&!/^(category|author|kw):\s*\S/i.test(t))))return [];
+ return terms;
+}
 function termMatch(term,post,text){
  const m=term.match(/^(category|author|kw):(.+)$/i);
  if(!m)return text.includes(lower(term));
  const [,field,value]=m;
- if(lower(field)==="kw")return text.includes(lower(value));
+ if(lower(field)==="kw")return text.includes(lower(value).trim());
  return lower(post[lower(field)])===lower(value).trim();
 }
 export function match(post,r){
  if(r.paused)return {reason:"",decision:"paused"};
  const text=lower(post.title+"\n"+post.body);
- if(r.exclude.some(k=>k && text.includes(lower(k))))return {reason:"",decision:"excluded"};
- const reasons=r.keywords.filter(k=>k && text.includes(lower(k)));
- for(const rule of r.regex){try{if(new RegExp(rule,"i").test(text))reasons.push(rule)}catch{}}
- if(post.category && r.categories.some(c=>lower(c)===lower(post.category)))reasons.push("分区:"+post.category);
- if(post.author && r.authors.some(a=>lower(a)===lower(post.author)))reasons.push("作者:"+post.author);
+ if(enabled(r,"exclude").some(k=>k && text.includes(lower(k))))return {reason:"",decision:"excluded"};
+ const reasons=enabled(r,"keywords").filter(k=>k && text.includes(lower(k)));
+ for(const rule of enabled(r,"regex")){try{if(new RegExp(rule,"i").test(text))reasons.push(rule)}catch{}}
+ if(post.category && enabled(r,"categories").some(c=>lower(c)===lower(post.category)))reasons.push("分区:"+post.category);
+ if(post.author && enabled(r,"authors").some(a=>lower(a)===lower(post.author)))reasons.push("作者:"+post.author);
  if(r.giveaway && (/抽奖|开奖/.test(text)||/\bgiveaway\b/i.test(text)))reasons.push("抽奖");
- for(const rule of r.and){
-  const terms=rule.split("&").map(t=>t.trim()).filter(Boolean);
+ for(const rule of enabled(r,"and")){
+  const terms=comboTerms(rule);
   if(terms.length>=2 && terms.every(t=>termMatch(t,post,text)))reasons.push("组合:"+rule);
  }
  return {reason:[...new Set(reasons)].join(", "),decision:reasons.length?"matched":"no_match"};
@@ -93,6 +101,16 @@ async function set(db,key,value){
 }
 export async function getRules(db,site){return {...defaultRules(site),...await get(db,"rules:"+site,{})};}
 function now(){return Date.now();}
+async function feedState(db,site,state,next,ok){
+ const alerted=!!state.alerted;
+ let message="";
+ if(ok&&alerted){message=`✅ RSS ${site.toUpperCase()} 数据源已恢复；故障期间可能漏帖。`;next.alerted=false;}
+ else if(!ok&&next.failures>=3&&!alerted){message=`⚠️ RSS ${site.toUpperCase()} 连续 ${next.failures} 次检查失败（${next.status}）。该源可能漏帖，其他源继续运行。`;next.alerted=true;}
+ else next.alerted=alerted;
+ const stmts=[db.prepare("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind("feed:"+site,JSON.stringify(next))];
+ if(message)stmts.push(db.prepare("INSERT INTO posts(site,id,url,title,category,author,reason,decision,message,state,due,created) VALUES('health',?,'',?,'','','','health',?,'pending',?,?)").bind(crypto.randomUUID(),"RSS "+site,message,now(),now()));
+ await db.batch(stmts);
+}
 async function bodyLimited(resp){
  const size=Number(resp.headers.get("content-length")||0);
  if(size>MAX_XML_BYTES)throw Error("RSS too large");
@@ -117,7 +135,7 @@ export async function pollFeed(env,site,fetcher=fetch){
   const resp=await fetcher(FEEDS[site],{headers,signal:AbortSignal.timeout(10000)});
   status="HTTP "+resp.status;
   if(resp.status===304){
-   await set(db,key,{...state,failures:0,next:0,last_ok:now(),status});
+   await feedState(db,site,state,{...state,failures:0,next:0,last_ok:now(),status},true);
    return;
   }
   if(!resp.ok){
@@ -125,7 +143,7 @@ export async function pollFeed(env,site,fetcher=fetch){
    if([403,429,503].includes(resp.status)){
     // No bypass: pause this source for at least five minutes.
     const delay=Math.max(300,Math.min(3600,60*2**Math.min(state.failures+1,6)),Number.isFinite(retry)?retry:0);
-    await set(db,key,{...state,failures:state.failures+1,next:now()+delay*1000,status});
+    await feedState(db,site,state,{...state,failures:state.failures+1,next:now()+delay*1000,status},false);
     return;
    }throw Error("HTTP failure");
   }
@@ -147,11 +165,11 @@ export async function pollFeed(env,site,fetcher=fetch){
    }
    await db.batch(statements);
   }
-  await set(db,key,{ready:true,failures:0,next:0,last_ok:now(),status,window:entries.length,
-   etag:resp.headers.get("etag")||"",modified:resp.headers.get("last-modified")||""});
+  await feedState(db,site,state,{ready:true,failures:0,next:0,last_ok:now(),status,window:entries.length,
+   etag:resp.headers.get("etag")||"",modified:resp.headers.get("last-modified")||""},true);
  }catch(e){
   const delay=Math.min(3600,60*2**Math.min(state.failures+1,6));
-  await set(db,key,{...state,failures:state.failures+1,next:now()+delay*1000,status:status==="HTTP 200"?"parse failure":status});
+  await feedState(db,site,state,{...state,failures:state.failures+1,next:now()+delay*1000,status:status==="HTTP 200"?"parse failure":status},false);
   console.warn("RSS",site,status,e?.name||"error");
  }
 }
@@ -159,7 +177,7 @@ async function send(env,p,fetcher){
  const resp=await fetcher(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`,{
   method:"POST",headers:{"Content-Type":"application/json"},signal:AbortSignal.timeout(8000),
   body:JSON.stringify({chat_id:env.CHAT_ID,text:p.message,link_preview_options:{is_disabled:true},
-    reply_markup:{inline_keyboard:[[{text:"查看原帖",url:p.url}]]}})
+    ...(p.url?{reply_markup:{inline_keyboard:[[{text:"查看原帖",url:p.url}]]}}:{})})
  });
  let json={};try{json=await resp.json();}catch{}
  return {ok:resp.ok&&json.ok===true,status:resp.status,retry:json.parameters?.retry_after};
@@ -209,7 +227,7 @@ const FIELDS={add:["keywords",true],remove:["keywords",false],addregex:["regex",
 const MENU=[
  ["start","命令帮助"],["add","添加关键词"],["remove","删除关键词"],["list","订阅列表"],["category","订阅板块"],
  ["uncategory","取消板块"],["categories","查看板块"],["giveaway","抽奖开关"],["addregex","添加正则"],["removeregex","删除正则"],
- ["and","添加组合规则"],["unand","删除组合规则"],["author","关注作者"],["unauthor","取消作者"],["exclude","屏蔽词"],
+ ["and","添加组合规则"],["unand","删除组合规则"],["on","开启单条规则"],["off","关闭单条规则"],["author","关注作者"],["unauthor","取消作者"],["exclude","屏蔽词"],
  ["unexclude","删除屏蔽词"],["pause","暂停"],["resume","恢复"],["status","监控状态"],["history","近期帖子"],
  ["reset","恢复默认规则"],["retryfailed","重试失败通知"],
 ];
@@ -224,12 +242,17 @@ const HELP=`🤖 KeywordBot · Workers / RSS
 /and ns category:交易 & kw:AT&T  /unand ns category:交易 & kw:AT&T
 /author ns 用户名  /unauthor ns 用户名
 /exclude ns 求购  /unexclude ns 求购
+/off ns kw:家宽  /on ns kw:家宽
 /pause ns  /resume ns
-/status  /history ns
+/status  /history ns  /history ns matched
 /reset ns confirm  /retryfailed ns confirm
 规则即时生效，只匹配之后的新帖子；RSS 不保证全部帖子。
 `;
-function show(site,r){return `[${site}] ${r.paused?"暂停":"运行"}\n关键词：${r.keywords.join("、")||"无"}\n正则：${r.regex.join("、")||"无"}\n分区：${r.categories.join("、")||"无"}\n作者：${r.authors.join("、")||"无"}\n组合：${r.and.join(" / ")||"无"}\n屏蔽：${r.exclude.join("、")||"无"}\n抽奖：${r.giveaway?"开":"关"}`;}
+function show(site,r){
+ const fields={keywords:"关键词",regex:"正则",categories:"分区",authors:"作者",and:"组合",exclude:"屏蔽"};
+ const lines=Object.entries(fields).map(([f,label])=>label+"："+(r[f].map(v=>((r.disabled?.[f]||[]).includes(ruleKey(f,v))?"⏸ ":"")+v).join(f==="and"?" / ":"、")||"无"));
+ return [`[${site}] ${r.paused?"暂停":"运行"}`,...lines,"抽奖："+(r.giveaway?"开":"关")].join("\n");
+}
 export async function command(db,text){
  const parts=text.trim().match(/^\/([a-z]+)(?:@\w+)?(?:\s+(\S+))?(?:\s+([\s\S]+))?$/i);
  if(!parts)return null;
@@ -238,16 +261,23 @@ export async function command(db,text){
  if(cmd==="status"){
   const states=await Promise.all(Object.keys(FEEDS).map(async s=>[s,await get(db,"feed:"+s,{status:"未检查"})]));
   const rows=(await db.prepare("SELECT site,state,COUNT(*) n FROM posts GROUP BY site,state").all()).results;
-  return ["📊 RSS 状态",...states.map(([s,f])=>`${s}：${f.status} | ${f.last_ok?new Date(f.last_ok).toISOString():"未成功"} | 窗口 ${f.window||0}`),...rows.map(r=>`${r.site} ${r.state}=${r.n}`)].join("\n");
+  return ["📊 RSS 状态",...states.map(([s,f])=>`${s}：${f.status} | ${f.last_ok?new Date(f.last_ok).toISOString():"未成功"} | 连续失败 ${f.failures||0} | 窗口 ${f.window||0}`),...rows.map(r=>`${r.site} ${r.state}=${r.n}`)].join("\n");
  }
  if(cmd==="list"&&!siteArg)return show("ns",await getRules(db,"ns"))+"\n\n"+show("l",await getRules(db,"l"));
+ if(!site&&cmd==="retryfailed"&&lower(siteArg)==="health"){
+  if(value!=="confirm")return "确认重试故障告警：/retryfailed health confirm";
+  const result=await db.prepare("UPDATE posts SET state='pending',attempts=0,due=?,error='' WHERE site='health' AND state='dead'").bind(now()).run();
+  return `已重试 ${result.meta.changes} 条故障告警`;
+ }
  if(!site)return "指定论坛 ns 或 l，发送 /start 查看命令。";
  if(cmd==="categories"){
   const rows=(await db.prepare("SELECT DISTINCT category FROM posts WHERE site=? AND category<>''").bind(site).all()).results;
   return [...new Set([...(site==="ns"?Object.values(NS_CATEGORIES):[]),...rows.map(x=>x.category)])].join("、")||"暂无已识别分区";
  }
  if(cmd==="history"){
-  const rows=(await db.prepare("SELECT title,url,decision,state,reason FROM posts WHERE site=? ORDER BY created DESC LIMIT 10").bind(site).all()).results;
+  if(value&&!["matched"].includes(value))return "用法：/history ns [matched]";
+  const extra=value==="matched"?" AND decision='matched'":"";
+  const rows=(await db.prepare("SELECT title,url,decision,state,reason FROM posts WHERE site=?"+extra+" ORDER BY created DESC LIMIT 10").bind(site).all()).results;
   return rows.map(p=>`${p.title.slice(0,100)}\n${p.decision}/${p.state} ${p.reason.slice(0,100)}\n${p.url}`).join("\n\n")||"暂无记录";
  }
  let r=await getRules(db,site);
@@ -261,7 +291,15 @@ export async function command(db,text){
   const result=await db.prepare("UPDATE posts SET state='pending',attempts=0,due=?,error='' WHERE site=? AND state='dead'").bind(now(),site).run();
   return `已重试 ${result.meta.changes} 条失败通知`;
  }
- if(["pause","resume"].includes(cmd))r.paused=cmd==="pause";
+ if(["on","off"].includes(cmd)){
+  const split=value.indexOf(":"),field=split<0?null:RULE_FIELDS[lower(value.slice(0,split))],v=value.slice(split+1).trim();
+  if(!field||!v)return "用法：/off ns kw:家宽（支持 kw/regex/category/author/exclude/and）";
+  const key=ruleKey(field,v);
+  if(!r[field].some(x=>ruleKey(field,x)===key))return "没有找到该规则；先用 /list 查看";
+  r.disabled??={};const list=r.disabled[field]??=[];
+  if(cmd==="off"&&!list.includes(key))list.push(key);
+  if(cmd==="on"&&list.includes(key))list.splice(list.indexOf(key),1);
+ }else if(["pause","resume"].includes(cmd))r.paused=cmd==="pause";
  else if(cmd==="giveaway"){
   if(!["on","off"].includes(value))return "/giveaway ns on 或 off";
   r.giveaway=value==="on";
@@ -269,11 +307,15 @@ export async function command(db,text){
   if(!value||value.length>200)return "规则长度 1–200 字符";
   const [field,add]=FIELDS[cmd];let list=r[field];
   if(field==="regex"&&add){try{new RegExp(value,"i")}catch{return "无效正则，未修改"}}
-  if(field==="and"&&add&&value.split("&").map(x=>x.trim()).filter(Boolean).length<2)return "组合规则至少需要两个以 & 分隔的条件";
+  if(field==="and"&&add&&!comboTerms(value).length)return "组合规则至少两个条件，& 两侧留空格；支持 kw:、category:、author:";
   // Exact duplicate detection for regex; other rules use case-insensitive comparison.
   const idx=list.findIndex(x=>field==="regex"?x===value:lower(x)===lower(value));
   if(add&&idx===-1){if(list.length>=50)return "该类规则最多 50 条";list.push(value);}
-  if(!add&&idx!==-1)list.splice(idx,1);
+  if(!add&&idx!==-1){
+   const key=ruleKey(field,list[idx]);
+   list.splice(idx,1);
+   if(r.disabled?.[field])r.disabled[field]=r.disabled[field].filter(x=>x!==key);
+  }
  }else return HELP;
  await set(db,"rules:"+site,r);
  return "✅ 已更新\n"+show(site,r);

@@ -98,3 +98,10 @@ npm ci
 npm test
 ```
 测试使用 Node 内置 node:sqlite 模拟 D1，通过真实 Worker handler 逻辑和模拟 HTTP，不需要用户密钥或联网运行。
+
+### P0 规则与健康告警
+
+- `/and ns category:交易 & kw:AT&T`：组合内所有条件必须满足。分隔符是两侧留空格的 ` & `，例如 AT&T 不会拆成两词；旧版未留空格的组合需重新添加。其他正向规则仍各自 OR 匹配；要仅推送组合结果，请暂停其他正向规则（包括默认关键词、正则及抽奖开关）。
+- `/off ns kw:家宽` / `/on ns kw:家宽` 暂停/恢复单条规则；类型 kw、regex、category、author、exclude、and。`/list` 标出暂停状态。规则保存在 D1，删除后重新添加默认启用。
+- `/history ns matched` 仅列最近十条命中帖子，`/history ns` 显示所有最近十帖及命中原因、投递状态和原帖直链。
+- 各 RSS 源连续三次实际检查失败后入队告警；恢复后入队恢复通知，避免反复刷屏。`/status` 显示连续失败次数和最近成功时间。告警与帖子共用持久化队列和重试策略；Bot API 或 Worker 整体不可用时不能保证即时通知。`/retryfailed health confirm` 重试告警死信。不需要修改已部署 D1 的表结构。

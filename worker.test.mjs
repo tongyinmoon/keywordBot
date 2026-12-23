@@ -96,3 +96,48 @@ test("cron lock prevents overlapping tick",async()=>{
  db.sql.prepare("INSERT INTO leases VALUES('cron','other',?)").run(Date.now()+1000);
  let calls=0;await tick(e,()=>{calls++;return new Response(feed("ns",[1]));});assert.equal(calls,0);
 });
+test("AND preserves literal ampersands and rejects partial match",async()=>{
+ const db=database();
+ const r={...defaultRules("ns"),keywords:[],regex:[],giveaway:false,and:["category:交易 & kw:AT&T"]};
+ assert.equal(match({title:"AT and test",body:"",category:"交易"},r).decision,"no_match");
+ assert.equal(match({title:"AT&T",body:"",category:"交易"},r).decision,"matched");
+ assert.match(await command(db,"/and ns kw:AT&T"),/至少/);
+});
+test("independent rule switch persists and deletion clears disabled state",async()=>{
+ const db=database();
+ await command(db,"/add ns MegaBox");
+ await command(db,"/off ns kw:MegaBox");
+ const p={title:"MegaBox",body:"",category:"交易"};
+ assert.equal(match(p,await getRules(db,"ns")).decision,"no_match");
+ assert.match(await command(db,"/list ns"),/⏸ MegaBox/);
+ await command(db,"/on ns kw:MegaBox");
+ assert.equal(match(p,await getRules(db,"ns")).decision,"matched");
+ await command(db,"/off ns kw:MegaBox");
+ await command(db,"/remove ns MegaBox");
+ await command(db,"/add ns MegaBox");
+ assert.equal(match(p,await getRules(db,"ns")).decision,"matched");
+});
+test("history distinguishes matched and baseline",async()=>{
+ const db=database(),e=env(db);
+ await pollFeed(e,"ns",()=>new Response(feed("ns",[1])));
+ await pollFeed(e,"ns",()=>new Response(feed("ns",[2])));
+ assert.match(await command(db,"/history ns matched"),/post-2-1/);
+ assert.doesNotMatch(await command(db,"/history ns matched"),/post-1-1/);
+ assert.match(await command(db,"/history ns"),/post-1-1/);
+});
+test("source alerts and recovery are queued once across failures",async()=>{
+ const db=database(),e=env(db),sent=[];
+ const fail=()=>new Response("error",{status:503});
+ const ready=()=>db.sql.exec("UPDATE kv SET value=json_set(value,'$.next',0) WHERE key='feed:ns'");
+ for(let i=0;i<4;i++){ready();await pollFeed(e,"ns",fail);}
+ const mock=async(url,opts)=>{sent.push(JSON.parse(opts.body));return Response.json({ok:true});};
+ await drain(e,mock);
+ assert.equal(sent.length,1);
+ assert.match(sent[0].text,/连续 3 次/);
+ assert.equal(sent[0].reply_markup,undefined);
+ ready();await pollFeed(e,"ns",()=>new Response(feed("ns",[1])));
+ await drain(e,mock);
+ assert.equal(sent.length,2);assert.match(sent[1].text,/已恢复/);
+ await pollFeed(e,"ns",()=>new Response(feed("ns",[1])));
+ await drain(e,mock);assert.equal(sent.length,2);
+});
