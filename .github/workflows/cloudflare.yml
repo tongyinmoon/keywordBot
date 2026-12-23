@@ -1,0 +1,18 @@
+name: Cloudflare offline tests
+on:
+  push:
+    branches: [cloudflare]
+  pull_request:
+    branches: [cloudflare]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm test
