@@ -9,7 +9,7 @@ import tomllib
 from pathlib import Path
 
 from core import Entry, Rules, Store, plain, topic, clip_utf16
-from commands import CommandManager, command_loop
+from commands import CommandManager, ModeController, command_loop
 
 log = logging.getLogger("forum-watch")
 FEEDS = {"NS": "https://rss.nodeseek.com/", "L": "https://linux.do/latest.rss"}
@@ -100,7 +100,7 @@ async def rss_loop(store, site, interval, client):
             log.warning("RSS %s failed (%s); retry in %ss", site, type(e).__name__, delay)
         await asyncio.sleep(delay)
 
-async def tg_loop(store, interval, limit):
+async def tg_loop(store, interval, limit, on_ready=None):
     from telethon import TelegramClient, events
     from telethon.errors import FloodWaitError
     client = TelegramClient(str(DATA / "reader"), int(os.environ["API_ID"]), os.environ["API_HASH"])
@@ -141,6 +141,7 @@ async def tg_loop(store, interval, limit):
             except Exception as e:
                 log.warning("TG event processing failed: %s",type(e).__name__)
 
+        if on_ready: on_ready()
         while True:
             full_batch = False
             for site,ch in chats.items():
@@ -242,6 +243,42 @@ async def supervise(name,factory,minimum=5,maximum=300):
         await asyncio.sleep(delay)
         delay=min(maximum,delay*2)
 
+def telegram_readiness():
+    if not (os.getenv("API_ID","").isdigit() and os.getenv("API_HASH")):
+        return "先填写 .env 中 API_ID / API_HASH，重新启动容器，再在 VPS 执行 docker compose run --rm monitor login。"
+    if not (DATA/"reader.session").is_file():
+        return "先在 VPS 执行 docker compose run --rm monitor login，完成登录后再切换。"
+    return None
+
+async def tg_mode_loop(controller,factory):
+    """Have at most one active TG worker; cancel and await disconnect on RSS-only."""
+    while True:
+        controller.changed.clear()
+        if controller.mode=="rss":
+            controller.tg_state="已关闭（无 MTProto 连接）"
+            await controller.changed.wait()
+            continue
+        async def attempt():
+            controller.tg_state="正在连接"
+            try:
+                missing=controller.readiness()
+                if missing:
+                    log.warning("TG credentials/session not ready; RSS continues")
+                    raise RuntimeError("Telegram not ready")
+                await factory(lambda:setattr(controller,"tg_state","已连接"))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                controller.tg_state="连接失败，等待重试"
+                raise
+        worker=asyncio.create_task(supervise("telegram",attempt))
+        try:
+            await controller.changed.wait()
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker,return_exceptions=True)
+            controller.tg_state="已关闭（无 MTProto 连接）"
+
 async def run(args, config):
     import httpx
     DATA.mkdir(parents=True,exist_ok=True, mode=0o700)
@@ -250,17 +287,32 @@ async def run(args, config):
     store = Store(DATA/("dry.sqlite" if args.dry_run else "watch.sqlite"),Rules(config["rules"]))
     if not args.dry_run and not all(os.getenv(k) for k in ("BOT_TOKEN","CHAT_ID")):
         raise ValueError("BOT_TOKEN and CHAT_ID are required")
-    manager = CommandManager(store)
+    rss_enabled=settings.get("rss",True)
+    tg_enabled=settings.get("telegram",True)
+    if args.rss_only and not rss_enabled:
+        raise ValueError("--rss-only requires RSS enabled")
+    if not rss_enabled and not tg_enabled:
+        raise ValueError("No enabled sources")
+    locked=None
+    if args.rss_only:
+        default="rss"
+        locked="使用 --rss-only 启动；本次不会建立个人 TG 连接。"
+    elif not rss_enabled:
+        default="tg"
+        locked="配置文件关闭了 RSS；请先启用 RSS 才能动态切换。"
+    else:
+        default="dual" if tg_enabled else "rss"
+    controller=ModeController(store,default,telegram_readiness,locked)
+    manager = CommandManager(store,controller)
     async with httpx.AsyncClient(timeout=20) as client:
         tasks = []
-        if settings.get("rss",True):
+        if rss_enabled:
             for site in FEEDS:
                 tasks.append(supervise("rss:"+site,lambda site=site: rss_loop(store,site,max(60,int(settings.get("rss_interval",90))),client)))
-        if settings.get("telegram",True) and not args.rss_only:
-            tasks.append(supervise("telegram",lambda: tg_loop(store,max(60,int(settings.get("reconcile_interval",120))),
-                                 max(20,min(1000,int(settings.get("history_limit",500)))))))
-        if not tasks:
-            raise ValueError("No enabled sources")
+        if not args.rss_only:
+            tasks.append(tg_mode_loop(controller,lambda ready:tg_loop(
+                store,max(60,int(settings.get("reconcile_interval",120))),
+                max(20,min(1000,int(settings.get("history_limit",500)))),on_ready=ready)))
         tasks.append(supervise("sender",lambda:send_loop(store,client,args.dry_run)))
         if not args.dry_run and settings.get("bot_commands",True):
             try:

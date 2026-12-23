@@ -24,7 +24,7 @@ MENU = [
     ("giveaway","抽奖提醒开关"),("addregex","添加正则"),
     ("removeregex","删除正则"),("author","关注作者"),("unauthor","取消作者关注"),
     ("exclude","添加屏蔽词"),("unexclude","取消屏蔽词"),
-    ("pause","暂停论坛提醒"),("resume","恢复论坛提醒"),("reset","恢复配置文件默认规则"),("retryfailed","重试死信"),("status","查看运行状态"),
+    ("mode","切换 RSS / 双源模式"),("pause","暂停论坛提醒"),("resume","恢复论坛提醒"),("reset","恢复配置文件默认规则"),("retryfailed","重试死信"),("status","查看运行状态"),
 ]
 HELP = """🤖 ForumWatch 命令
 论坛代码：ns = NodeSeek；l = Linux.do
@@ -46,6 +46,7 @@ HELP = """🤖 ForumWatch 命令
 /resume ns — 恢复新提醒
 /reset ns confirm — 恢复 config.toml 中的 NS 规则
 /retryfailed ns confirm — 手动重试 NS 永久失败通知
+/mode — 查看并切换数据源；rss 仅 RSS，dual 双源
 /status — 查看接收、匹配和发送状态
 /help — 查看帮助
 
@@ -64,9 +65,47 @@ def owner_message(update, owner_id):
         return message["text"]
     return None
 
+MODE_BUTTONS = {"⚡ 双源模式":"/mode dual","🌐 RSS 模式":"/mode rss","📊 运行状态":"/status","📋 订阅列表":"/list"}
+MODE_KEYBOARD = {"keyboard":[["⚡ 双源模式","🌐 RSS 模式"],["📊 运行状态","📋 订阅列表"]],"resize_keyboard":True}
+MODE_KEY = "monitor:mode"
+
+class ModeController:
+    """Persistent desired mode; worker lifetime is reconciled by the monitor."""
+    def __init__(self,store,default,readiness,locked=None):
+        self.store=store
+        self.readiness=readiness
+        self.locked=locked
+        self.changed=asyncio.Event()
+        saved=store.get(MODE_KEY)
+        self.mode=default if locked or saved not in ("rss","dual") else saved
+        self.tg_state="已关闭" if self.mode=="rss" else "等待连接"
+    def describe(self):
+        label={"rss":"🌐 RSS-only","dual":"⚡ TG + RSS 双源","tg":"仅 TG"}[self.mode]
+        note=self.readiness() if self.mode!="rss" else None
+        return "监控模式："+label+"\n频道连接："+self.tg_state+("\n"+note if note else "")+("\n"+self.locked if self.locked else "")
+    def request(self, mode):
+        if not mode:
+            return self.describe()+"\n可点击下方模式按钮或发送 /mode rss、/mode dual。"
+        if mode not in ("rss","dual"):
+            return "用法：/mode rss 或 /mode dual"
+        if self.locked:
+            return self.describe()+"\n当前启动参数锁定了模式。"
+        if mode=="dual":
+            missing=self.readiness()
+            if missing:
+                return "未切换模式："+missing
+        if mode==self.mode:
+            return self.describe()
+        self.store.set(MODE_KEY,mode)
+        self.mode=mode
+        self.tg_state="等待连接" if mode=="dual" else "正在断开"
+        self.changed.set()
+        return "✅ 已保存模式切换，后台正在应用。\n"+self.describe()
+
 class CommandManager:
-    def __init__(self, store):
+    def __init__(self, store, modes=None):
         self.store = store
+        self.modes = modes
         self.defaults = copy.deepcopy(store.rules.rules)
         self.rules = copy.deepcopy(self.defaults)
         for site in ("NS","L"):
@@ -99,6 +138,7 @@ class CommandManager:
              sum(decision='matched') matched,sum(ever_matched) ever_matched FROM posts GROUP BY site""").fetchall()
         q = self.store.db.execute("SELECT state,count(*) n FROM outbox GROUP BY state").fetchall()
         lines = ["📊 ForumWatch 状态（累计）"]
+        if self.modes: lines.append(self.modes.describe())
         for row in counts:
             lines.append(f"{row['site']}：接收 {row['total']}，TG {row['tg']}，RSS {row['rss']}，双源 {row['both']}，当前匹配 {row['matched']}，历史命中过 {row['ever_matched']}")
         if not counts: lines.append("尚未接收到帖子")
@@ -106,6 +146,7 @@ class CommandManager:
         return "\n".join(lines)
 
     def handle(self, text):
+        text=MODE_BUTTONS.get(text.strip(),text)
         parts = text.strip().split(maxsplit=2)
         if not parts or not parts[0].startswith("/"):
             return None
@@ -114,6 +155,10 @@ class CommandManager:
             return HELP
         if cmd == "status":
             return self.status()
+        if cmd == "mode":
+            if not self.modes:
+                return "此实例不支持动态模式切换。"
+            return self.modes.request(parts[1].lower() if len(parts)==2 else "" if len(parts)==1 else "invalid")
         if cmd == "list" and len(parts)==1:
             return self.show("NS")+"\n\n"+self.show("L")
         site = SITES.get(parts[1].casefold()) if len(parts)>=2 else None
@@ -177,12 +222,14 @@ class CommandManager:
 async def api(client, token, method, payload, timeout=40):
     return await client.post(f"https://api.telegram.org/bot{token}/{method}",json=payload,timeout=timeout)
 
-async def reply(client, token, owner, text):
+async def reply(client, token, owner, text, keyboard=False):
     # UTF-16-safe upper bound even for emoji; sequential replies.
     for i in range(0,len(text),1500):
         chunk=text[i:i+1500]
         for _ in range(3):
-            r=await api(client,token,"sendMessage",{"chat_id":owner,"text":chunk})
+            payload={"chat_id":owner,"text":chunk}
+            if keyboard and i+1500>=len(text): payload["reply_markup"]=MODE_KEYBOARD
+            r=await api(client,token,"sendMessage",payload)
             if r.is_success and r.json().get("ok"): break
             if r.status_code==429:
                 await asyncio.sleep(max(1,int(r.json().get("parameters",{}).get("retry_after",1))))
@@ -224,7 +271,9 @@ async def command_loop(manager,client,token,owner_id):
                 text=owner_message(upd,owner_id)
                 if text is not None:
                     response=manager.handle(text)
-                    if response: await reply(client,token,owner_id,response)
+                    if response:
+                        cmd=MODE_BUTTONS.get(text.strip(),text).split(maxsplit=1)[0].split("@",1)[0].lower()
+                        await reply(client,token,owner_id,response,keyboard=bool(manager.modes and cmd in ("/start","/help","/mode","/status")))
                 # Changes are persisted before acknowledgment. Add/remove/set commands are
                 # idempotent, so a replay after a network error won't duplicate a rule.
                 offset=max(offset,next_offset)

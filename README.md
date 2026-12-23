@@ -40,11 +40,14 @@
 | `/pause ns` / `/resume ns` | 暂停 / 恢复新提醒 |
 | `/reset ns confirm` | 丢弃该论坛的 Chat 自定义设置，恢复配置文件规则 |
 | `/retryfailed ns confirm` | 修复投递问题后，重试死信 |
-| `/status` | 查看来源覆盖、当前/历史命中与发送队列统计 |
+| `/mode` / `/mode rss` / `/mode dual` | 查看 / 即时切换 RSS-only 与 TG+RSS 双源 |
+| `/status` | 查看模式、来源覆盖、当前/历史命中与发送队列统计 |
 
 论坛参数为 `ns` 或 `l`（Linux.do）。所有命令仅接受配置的正数 CHAT_ID 对应的私人聊天发出的本人消息；其他用户和群组无法修改规则。无需 webhook、域名或入站端口。一个 Token 只运行一个轮询实例。
 
 初始规则来自 config.toml；Bot 修改后的论坛规则保存在 SQLite，重启后优先读取已保存的该论坛规则。修改后新收到的帖子立即按新规则处理；不是重扫历史，已发送通知不会撤回。关闭抽奖专用规则不会覆盖普通关键词匹配（例如你主动订阅了“抽奖”）。暂停只影响新匹配事件，已有待发队列可能仍会发送。
+
+发送 /start、/mode 或 /status 会显示常用 Telegram 键盘，包括「双源模式」「RSS 模式」。切换到 RSS-only 会真实取消 MTProto 监听并断开连接；保留已有 session、历史游标和待发队列，切回双源后按游标补拉，正常去重。首次启用双源仍需要填写 API_ID / API_HASH，并在自己的 VPS 上执行 docker compose run --rm monitor login。如果没有设置过账号凭据，要先更新 .env 并重新创建容器（docker compose up -d），之后完成登录。未授权或连接失败时状态会提示，RSS 与 Bot 继续运行。模式写入 SQLite，重启后优先使用已保存的模式；config.toml 的 telegram 用于首次默认模式，--rss-only 或 rss=false 显式启动参数会锁定模式。
 
 版本升级：保留 Compose state 卷，拉取代码后执行 `docker compose up -d --build`；不要执行 `docker compose down -v`，否则会删除订阅数据库和登录 session。
 
