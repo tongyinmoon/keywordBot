@@ -7,16 +7,16 @@ reconcile_interval = 120
 history_limit = 500
 
 [rules.NS]
-keywords = ["家宽", "ISP", "AT&T", "ATT", "Verizon", "Spectrum", "补货"]
-regex = ["(?i)\\bDMIT\\b", "搬瓦工"]
+keywords = ["家宽", "AT&T", "Verizon", "Spectrum", "补货"]
+regex = ["(?a:\\b(?:ATT|ISP|DMIT)\\b)", "搬瓦工"]
 exclude = []
 categories = []
 authors = []
 giveaways = true
 
 [rules.L]
-keywords = ["家宽", "ISP", "AT&T", "Verizon", "VPS", "补货"]
-regex = []
+keywords = ["家宽", "AT&T", "Verizon", "VPS", "补货"]
+regex = ["(?a:\\b(?:ATT|ISP)\\b)"]
 exclude = []
 categories = []
 authors = []

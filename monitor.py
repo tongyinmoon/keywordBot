@@ -8,7 +8,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from core import Entry, Rules, Store, plain, topic
+from core import Entry, Rules, Store, plain, topic, clip_utf16
 from commands import CommandManager, command_loop
 
 log = logging.getLogger("forum-watch")
@@ -32,8 +32,14 @@ def tg_entry(msg):
             title = title or label
     urls.extend(URL_RE.findall(text))
     author = ""
-    if title and " 在 " in text and " 中发帖" in text:
-        author = text.split(" 在 ", 1)[0].strip()
+    # The official L channel uses an exact author/title header on the first line.
+    if title and "\n" not in title:
+        header = text.split("\n",1)[0].strip()
+        suffix = " 在 " + title + " 中发帖"
+        if header.endswith(suffix):
+            prefix = header[:-len(suffix)].strip()
+            if 0 < len(prefix) <= 120:
+                author = prefix
     for url in urls:
         url = url.rstrip(".,，。)）")
         if topic(url):
@@ -51,8 +57,16 @@ def rss_entry(item):
     return Entry(url, plain(item.get("title")), plain(item.get("summary")),
                  plain(category), plain(item.get("author")), "rss")
 
-async def rss_loop(store, site, interval, client):
+def parse_rss(content):
     import feedparser
+    parsed=feedparser.parse(content)
+    if not parsed.version or (parsed.bozo and not parsed.entries):
+        raise ValueError("invalid RSS")
+    if parsed.bozo:
+        log.warning("RSS returned recoverable parse warnings; retaining parsed entries")
+    return parsed
+
+async def rss_loop(store, site, interval, client):
     url = FEEDS[site]
     delay = interval
     key = f"rss:init:{site}"
@@ -68,9 +82,7 @@ async def rss_loop(store, site, interval, client):
                 log.warning("RSS %s HTTP %s; retry in %ss", site, r.status_code, delay)
             else:
                 r.raise_for_status()
-                parsed = feedparser.parse(r.content)
-                if parsed.bozo or not parsed.version:
-                    raise ValueError("invalid RSS")
+                parsed = parse_rss(r.content)
                 first = store.get(key) is None
                 entries = [e for x in parsed.entries if (e := rss_entry(x)) and topic(e.url)[0] == site]
                 if not entries:
@@ -92,11 +104,11 @@ async def tg_loop(store, interval, limit):
     from telethon import TelegramClient, events
     from telethon.errors import FloodWaitError
     client = TelegramClient(str(DATA / "reader"), int(os.environ["API_ID"]), os.environ["API_HASH"])
-    await client.connect()
-    if not await client.is_user_authorized():
-        await client.disconnect()
-        raise RuntimeError("Telegram session missing: run monitor.py login first")
     try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            log.error("Telegram session missing: run monitor.py login first; other sources continue")
+            raise RuntimeError("Telegram session missing")
         chats = {site: await client.get_entity(name) for site,name in CHANNELS.items()}
         site_map = {ch.id: site for site,ch in chats.items()}
         lock = asyncio.Lock()
@@ -130,6 +142,7 @@ async def tg_loop(store, interval, limit):
                 log.warning("TG event processing failed: %s",type(e).__name__)
 
         while True:
+            full_batch = False
             for site,ch in chats.items():
                 try:
                     key = f"tg:cursor:{site}"
@@ -140,7 +153,8 @@ async def tg_loop(store, interval, limit):
                             await ingest(msg,site)
                             store.set(key,msg.id)
                     if len(messages) >= limit:
-                        log.warning("TG %s history batch full; next reconciliation continues",site)
+                        full_batch = True
+                        log.warning("TG %s history batch full; continuing catch-up promptly",site)
                     else:
                         log.info("TG %s replay checked: %s new messages",site,len(messages))
                 except FloodWaitError as e:
@@ -148,7 +162,7 @@ async def tg_loop(store, interval, limit):
                     await asyncio.sleep(e.seconds+1)
                 except Exception as e:
                     log.warning("TG %s replay failed: %s",site,type(e).__name__)
-            await asyncio.sleep(interval)
+            await asyncio.sleep(2 if full_batch else interval)
     finally:
         await client.disconnect()
 
@@ -165,8 +179,18 @@ async def send_loop(store, client, dry):
             store.delivered(row)
             continue
         try:
+            text = row["message"]
+            if "\n" in text:
+                body, tail = text.rsplit("\n",1)
+                if topic(tail):
+                    from core import utf16_len
+                    text = clip_utf16(body,3800-utf16_len(tail)-1)+"\n"+tail
+                else:
+                    text = clip_utf16(text,3800)
+            else:
+                text = clip_utf16(text,3800)
             resp = await client.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                                     json={"chat_id":chat,"text":row["message"],
+                                     json={"chat_id":chat,"text":text,
                                            "link_preview_options":{"is_disabled":True}})
             if resp.is_success and resp.json().get("ok"):
                 store.delivered(row)
@@ -176,8 +200,12 @@ async def send_loop(store, client, dry):
                 if resp.status_code == 429:
                     try: retry = resp.json().get("parameters",{}).get("retry_after")
                     except ValueError: pass
-                store.retry(row,f"HTTP {resp.status_code}",retry)
-                log.warning("Delivery failed %s/%s status=%s",row["site"],row["id"],resp.status_code)
+                if 400 <= resp.status_code < 500 and resp.status_code not in (408,429):
+                    store.dead(row,f"HTTP {resp.status_code}")
+                    log.warning("Permanent delivery failure %s/%s status=%s",row["site"],row["id"],resp.status_code)
+                else:
+                    store.retry(row,f"HTTP {resp.status_code}",retry)
+                    log.warning("Delivery failed %s/%s status=%s",row["site"],row["id"],resp.status_code)
         except Exception as e:
             # Error strings and request objects can contain token-bearing URLs.
             store.retry(row,type(e).__name__)
@@ -197,6 +225,23 @@ async def login():
     finally:
         await client.disconnect()
 
+async def supervise(name,factory,minimum=5,maximum=300):
+    """Restart one failed worker without cancelling sibling tasks."""
+    delay=minimum
+    while True:
+        started=asyncio.get_running_loop().time()
+        try:
+            await factory()
+            log.warning("Worker %s exited; restarting",name)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("Worker %s failed (%s); restarting in %ss",name,type(e).__name__,delay)
+        if asyncio.get_running_loop().time()-started >= maximum:
+            delay=minimum
+        await asyncio.sleep(delay)
+        delay=min(maximum,delay*2)
+
 async def run(args, config):
     import httpx
     DATA.mkdir(parents=True,exist_ok=True, mode=0o700)
@@ -210,19 +255,22 @@ async def run(args, config):
         tasks = []
         if settings.get("rss",True):
             for site in FEEDS:
-                tasks.append(rss_loop(store,site,max(60,int(settings.get("rss_interval",90))),client))
+                tasks.append(supervise("rss:"+site,lambda site=site: rss_loop(store,site,max(60,int(settings.get("rss_interval",90))),client)))
         if settings.get("telegram",True) and not args.rss_only:
-            tasks.append(tg_loop(store,max(60,int(settings.get("reconcile_interval",120))),
-                                 max(20,min(1000,int(settings.get("history_limit",500))))))
+            tasks.append(supervise("telegram",lambda: tg_loop(store,max(60,int(settings.get("reconcile_interval",120))),
+                                 max(20,min(1000,int(settings.get("history_limit",500)))))))
         if not tasks:
             raise ValueError("No enabled sources")
-        tasks.append(send_loop(store,client,args.dry_run))
+        tasks.append(supervise("sender",lambda:send_loop(store,client,args.dry_run)))
         if not args.dry_run and settings.get("bot_commands",True):
             try:
                 owner = int(os.environ["CHAT_ID"])
             except ValueError:
                 owner = 0
-            tasks.append(command_loop(manager,client,os.environ["BOT_TOKEN"],owner))
+            if owner>0:
+                tasks.append(supervise("commands",lambda:command_loop(manager,client,os.environ["BOT_TOKEN"],owner)))
+            else:
+                log.warning("Bot commands disabled: CHAT_ID must be a positive private user ID")
         await asyncio.gather(*tasks)
 
 def main():

@@ -9,6 +9,22 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 log = logging.getLogger(__name__)
+MAX_SEND_ATTEMPTS = 12
+
+def utf16_len(text):
+    return len(text.encode("utf-16-le")) // 2
+
+def clip_utf16(text, limit):
+    # Do not split a surrogate pair, and keep the URL separately.
+    return text.encode("utf-16-le")[:max(0,limit)*2].decode("utf-16-le",errors="ignore")
+
+def notification_text(p, reason, url):
+    header = f"🔔 [{p['site']}] {p['title'] or '新帖'}\n命中：{reason}\n"
+    if p["category"]: header += f"分区：{p['category']}\n"
+    if p["author"]: header += f"作者：{p['author']}\n"
+    content = header + "\n" + clip_utf16(p["body"],1800)
+    return clip_utf16(content,3800-utf16_len(url)-1) + "\n" + url
+
 
 class Text(HTMLParser):
     def __init__(self):
@@ -71,7 +87,7 @@ class Rules:
             reasons.append("分区:" + p["category"])
         if p["author"] and p["author"].casefold() in [a.casefold() for a in rule.get("authors", [])]:
             reasons.append("作者:" + p["author"])
-        if rule.get("giveaways") and any(w in text for w in ("抽奖", "开奖", "赠送", "giveaway")):
+        if rule.get("giveaways") and (any(w in text for w in ("抽奖", "开奖")) or re.search(r"(?a:\bgiveaway\b)",text)):
             reasons.append("抽奖")
         return ", ".join(dict.fromkeys(reasons)), ("matched" if reasons else "no_match" if p["category"] else "no_match/category_unknown")
 
@@ -81,6 +97,7 @@ CREATE TABLE IF NOT EXISTS posts(
  title TEXT NOT NULL, body TEXT NOT NULL, category TEXT NOT NULL, author TEXT NOT NULL,
  tg INTEGER NOT NULL DEFAULT 0, rss INTEGER NOT NULL DEFAULT 0,
  baseline INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL DEFAULT '',
+ ever_matched INTEGER NOT NULL DEFAULT 0,
  first_seen REAL NOT NULL, updated REAL NOT NULL, PRIMARY KEY(site,id));
 CREATE TABLE IF NOT EXISTS outbox(
  site TEXT NOT NULL, id TEXT NOT NULL, message TEXT NOT NULL,
@@ -95,6 +112,12 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        # Upgrade existing databases without disturbing subscriptions or sent notifications.
+        if "ever_matched" not in {r[1] for r in self.db.execute("PRAGMA table_info(posts)")}:
+            with self.db:
+                self.db.execute("ALTER TABLE posts ADD COLUMN ever_matched INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("""UPDATE posts SET ever_matched=1 WHERE baseline=0 AND
+                    (decision='matched' OR EXISTS (SELECT 1 FROM outbox o WHERE o.site=posts.site AND o.id=posts.id))""")
         self.rules = rules
     def get(self, key, default=None):
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -102,6 +125,9 @@ class Store:
     def set(self, key, value):
         with self.db:
             self.db.execute("INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key,str(value)))
+    def unset(self,key):
+        with self.db:
+            self.db.execute("DELETE FROM meta WHERE key=?",(key,))
     def ingest(self, e, baseline=False):
         key = topic(e.url)
         if not key:
@@ -128,15 +154,11 @@ class Store:
                     (site,ident,url,e.title,e.body,e.category,e.author,int(e.source=="tg"),int(e.source=="rss"),base,now,now))
             p = self.db.execute("SELECT * FROM posts WHERE site=? AND id=?", (site,ident)).fetchone()
             reason, decision = self.rules.match(p)
-            self.db.execute("UPDATE posts SET reason=?,decision=? WHERE site=? AND id=?", (reason,"baseline" if base else decision,site,ident))
+            self.db.execute("UPDATE posts SET reason=?,decision=?,ever_matched=max(ever_matched,?) WHERE site=? AND id=?", (reason,"baseline" if base else decision,int(bool(reason) and not base),site,ident))
             if reason and not base:
-                message = f"🔔 [{site}] {p['title'] or '新帖'}\n命中：{reason}\n"
-                if p["category"]: message += f"分区：{p['category']}\n"
-                if p["author"]: message += f"作者：{p['author']}\n"
-                message += f"\n{p['body'][:1800]}\n{url}"
-                message = message[:3500] if len(message) <= 3500 else message[:3400] + "\n" + url
+                message = notification_text(p,reason,url)
                 self.db.execute("INSERT OR IGNORE INTO outbox(site,id,message,due) VALUES(?,?,?,?)", (site,ident,message,now))
-            elif not reason:
+            elif not reason and decision != "paused":
                 # A richer source can add an exclusion before a queued alert is sent.
                 self.db.execute("DELETE FROM outbox WHERE site=? AND id=? AND state='pending' AND attempts=0", (site,ident))
         log.info("topic %s/%s source=%s decision=%s", site,ident,e.source,"baseline" if base else decision)
@@ -146,11 +168,21 @@ class Store:
     def delivered(self, row):
         with self.db:
             self.db.execute("UPDATE outbox SET state='sent',error='' WHERE site=? AND id=?", (row["site"],row["id"]))
+    def dead(self,row,error):
+        with self.db:
+            self.db.execute("UPDATE outbox SET state='dead',attempts=attempts+1,error=? WHERE site=? AND id=?", (error,row["site"],row["id"]))
+    def requeue_dead(self,site):
+        with self.db:
+            result=self.db.execute("UPDATE outbox SET state='pending',attempts=0,due=?,error='' WHERE site=? AND state='dead'",(time.time(),site))
+            return result.rowcount
     def retry(self, row, error, delay=None):
+        if row["attempts"]+1 >= MAX_SEND_ATTEMPTS:
+            self.dead(row,error)
+            return
         d = min(3600, 5 * 2**min(row["attempts"],10)) if delay is None else max(1,delay)
         with self.db:
             self.db.execute("UPDATE outbox SET attempts=attempts+1,due=?,error=? WHERE site=? AND id=?", (time.time()+d,error,row["site"],row["id"]))
     def stats(self):
-        return [dict(r) for r in self.db.execute("""SELECT p.site,p.id,p.title,p.tg,p.rss,p.category,p.decision,p.reason,
-            coalesce(o.state,'-') AS delivery,coalesce(o.attempts,0) AS attempts
+        return [dict(r) for r in self.db.execute("""SELECT p.site,p.id,p.title,p.tg,p.rss,p.category,p.decision,p.reason,p.ever_matched,
+            coalesce(o.state,'-') AS delivery,coalesce(o.attempts,0) AS attempts,coalesce(o.error,'') AS error
             FROM posts p LEFT JOIN outbox o USING(site,id) ORDER BY p.updated DESC LIMIT 80""")]

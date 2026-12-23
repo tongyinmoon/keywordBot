@@ -24,7 +24,7 @@ MENU = [
     ("giveaway","抽奖提醒开关"),("addregex","添加正则"),
     ("removeregex","删除正则"),("author","关注作者"),("unauthor","取消作者关注"),
     ("exclude","添加屏蔽词"),("unexclude","取消屏蔽词"),
-    ("pause","暂停论坛提醒"),("resume","恢复论坛提醒"),("status","查看运行状态"),
+    ("pause","暂停论坛提醒"),("resume","恢复论坛提醒"),("reset","恢复配置文件默认规则"),("retryfailed","重试死信"),("status","查看运行状态"),
 ]
 HELP = """🤖 ForumWatch 命令
 论坛代码：ns = NodeSeek；l = Linux.do
@@ -44,6 +44,8 @@ HELP = """🤖 ForumWatch 命令
 /unexclude ns 求购 — 移除屏蔽词
 /pause ns — 暂停新提醒
 /resume ns — 恢复新提醒
+/reset ns confirm — 恢复 config.toml 中的 NS 规则
+/retryfailed ns confirm — 手动重试 NS 永久失败通知
 /status — 查看接收、匹配和发送状态
 /help — 查看帮助
 
@@ -65,7 +67,8 @@ def owner_message(update, owner_id):
 class CommandManager:
     def __init__(self, store):
         self.store = store
-        self.rules = copy.deepcopy(store.rules.rules)
+        self.defaults = copy.deepcopy(store.rules.rules)
+        self.rules = copy.deepcopy(self.defaults)
         for site in ("NS","L"):
             saved = store.get("rules:"+site)
             if saved is not None:
@@ -93,11 +96,11 @@ class CommandManager:
     def status(self):
         counts = self.store.db.execute("""SELECT site,count(*) total,
              sum(tg) tg,sum(rss) rss,sum(tg=1 AND rss=1) both,
-             sum(decision='matched') matched FROM posts GROUP BY site""").fetchall()
+             sum(decision='matched') matched,sum(ever_matched) ever_matched FROM posts GROUP BY site""").fetchall()
         q = self.store.db.execute("SELECT state,count(*) n FROM outbox GROUP BY state").fetchall()
         lines = ["📊 ForumWatch 状态（累计）"]
         for row in counts:
-            lines.append(f"{row['site']}：接收 {row['total']}，TG {row['tg']}，RSS {row['rss']}，双源 {row['both']}，匹配 {row['matched']}")
+            lines.append(f"{row['site']}：接收 {row['total']}，TG {row['tg']}，RSS {row['rss']}，双源 {row['both']}，当前匹配 {row['matched']}，历史命中过 {row['ever_matched']}")
         if not counts: lines.append("尚未接收到帖子")
         lines.append("队列：" + ("，".join(f"{r['state']}={r['n']}" for r in q) if q else "空"))
         return "\n".join(lines)
@@ -129,6 +132,21 @@ class CommandManager:
             self.save(site,new)
             return f"[{site}] 已{'暂停' if new['paused'] else '恢复'}新提醒。"
         val = parts[2].strip() if len(parts)==3 else ""
+        if cmd=="reset":
+            if val.lower()!="confirm":
+                return f"恢复 {site} 规则会删除你的 Bot 自定义订阅；确认请发送 /reset {site.lower()} confirm"
+            candidate=copy.deepcopy(self.rules)
+            candidate[site]=copy.deepcopy(self.defaults.get(site,{}))
+            compiled=Rules(candidate)
+            self.store.unset("rules:"+site)
+            self.rules=candidate
+            self.store.rules=compiled
+            return f"[{site}] 已恢复启动时加载的 config.toml 规则；重启后将读取最新文件。"
+        if cmd=="retryfailed":
+            if val.lower()!="confirm":
+                return f"重新投递死信前请先修复接收端问题。确认请发送 /retryfailed {site.lower()} confirm"
+            count=self.store.requeue_dead(site)
+            return f"[{site}] 已重新排队 {count} 条失败通知。"
         if cmd=="giveaway":
             if val.casefold() not in ("on","off"):
                 return "用法：/giveaway ns on 或 /giveaway ns off"
