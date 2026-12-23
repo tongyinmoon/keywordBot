@@ -1,85 +1,100 @@
-# ForumWatch
+# keywordBot · Cloudflare Workers 版
 
-轻量自用 NodeSeek / Linux.do 新帖通知服务。Python + SQLite，支持两个独立公开数据源和 Telegram Bot 推送。不登录论坛、不请求主帖页面、不处理验证码。
+Serverless 自用 Telegram 关键词监控，不需要 VPS、个人 Telegram 登录会话、Web 管理后台或 LLM。**本分支只使用公开 RSS，不是 main 分支的 Telethon 双源版。** 秒级抢货建议继续用 [main / Docker 版](https://github.com/tongyinmoon/keywordBot/tree/main)。
 
-- Telegram 频道长连接优先：`@nodeseekc`、`@linux_do_channel`。
-- RSS 补充标题/摘要/分类：`https://rss.nodeseek.com/`、`https://linux.do/latest.rss`。
-- 以论坛 + topic ID 去重，RSS 新增正文能再次触发规则；源是否出现、过滤原因、发送状态可审计。
-- SQLite 持久化待发送队列、自动重试、断线历史补拉、首次启动不批量推送旧帖。
-- 单独的 RSS-only 模式，不需要个人 Telegram session。
+## 架构
 
-## 快速部署（Docker Compose）
+Cloudflare Workers Cron（每分钟）→ NS/L 站公开 RSS → D1 去重、规则与发送队列 → Telegram Bot。
+Telegram 向 Worker 的 HTTPS webhook 投递管理命令，所有设置保存在 D1。只接受指定私聊用户的命令和验证通过的 Telegram webhook 请求。无需配置域名，workers.dev 地址即可。
 
-1. `cp .env.example .env && chmod 600 .env`。
-2. 用 @BotFather 建立自己的 Bot，发 `/start` 给它，在本机通过 Bot API 的 getUpdates 查找自己的 chat.id。将 BOT_TOKEN 和 CHAT_ID 写入 .env。不要把 token 贴给别人或写进 Git。
-3. 若开启频道监听，向 https://my.telegram.org 申请 API_ID、API_HASH，写入 .env；使用自有 Telegram 账号先订阅两个公开频道。
-4. 编辑 config.toml。
-5. `docker compose build`
-6. 频道模式首次运行 `docker compose run --rm monitor login`，**在自己的终端**输入 Telegram 手机号、验证码及可能的两步验证密码。如果只想使用 RSS，把 config.toml 的 telegram 改为 false，跳过这一步。
-7. `docker compose up -d`
-8. `docker compose logs -f monitor`
-9. `docker compose exec monitor python monitor.py stats` 查看最近 80 条已接收的帖子、数据源、匹配原因和推送结果。关闭或编辑配置后用 `docker compose restart monitor`。
+**边界**：Cron 不是精确实时推送；RSS 有缓存、窗口限制或 403，后端遗漏不能补回；Worker 免费版每次调用 CPU 上限 10ms，RSS 解析在真实边缘环境的开销未测量，不能保证一直在免费额度内运行。此项目通过本地模拟测试，尚未在你的 Cloudflare 账号部署。官方 [Workers 限制](https://developers.cloudflare.com/workers/platform/limits/) 与 [D1 价格](https://developers.cloudflare.com/d1/platform/pricing/)。
 
-### 在 Telegram 直接管理订阅（推荐）
+## 部署（本机 Node.js 22.13+ 或 24）
 
-启动服务后向自己的 Bot 发送 `/start` 或 `/help`，可通过命令菜单管理，不需要 SSH 登录 VPS。
+1. 克隆 `cloudflare` 分支，安装依赖：
+   ```bash
+   git clone -b cloudflare https://github.com/tongyinmoon/keywordBot.git
+   cd keywordBot
+   npm ci
+   npm test
+   npx wrangler login
+   ```
+
+2. 创建 D1 并初始化：
+   ```bash
+   npx wrangler d1 create keywordbot
+   ```
+   将返回的 database_id 填进 wrangler.toml，不要保留占位值。然后：
+   ```bash
+   npx wrangler d1 execute keywordbot --remote --file=schema.sql
+   ```
+
+3. 在 @BotFather 创建 **新的** Bot，给它发 /start，在本地用 getUpdates 获取你的个人 chat.id（正整数）。已有 Docker 版 Bot 不要复用：设置 webhook 后同一个 Bot 无法使用 getUpdates。
+
+4. 保存 Worker Secrets；以下命令都会交互输入相应值：
+   ```bash
+   npx wrangler secret put BOT_TOKEN
+   npx wrangler secret put CHAT_ID
+   npx wrangler secret put WEBHOOK_SECRET
+   ```
+   WEBHOOK_SECRET 可以本地用 `openssl rand -hex 32` 生成；只使用字母、数字、下划线、连字符。
+   不把任何真实值保存到 GitHub 或 wrangler.toml。首次部署时若 CLI 要求先创建 Worker，可先执行部署，再设置 Secrets。
+
+5. 部署：
+   ```bash
+   npm run deploy
+   ```
+   记录输出的 workers.dev HTTPS URL。
+
+6. 注册 webhook 和 Telegram 命令菜单。在**自己电脑**复制 `.dev.vars.example` 为 `.dev.vars`，填入同样三个值：
+   ```bash
+   cp .dev.vars.example .dev.vars
+   chmod 600 .dev.vars
+   # 用编辑器填写真实值，然后：
+   node --env-file=.dev.vars setup-webhook.mjs https://keywordbot.YOUR-SUBDOMAIN.workers.dev
+   ```
+   此命令只在你自己本机执行。设置成功后可删除本地 .dev.vars 或妥善保存。Bot webhook 被设置为 max_connections=1，防止同一用户同时改设置。请勿用同一个 Bot Token 同时运行 Docker 和 Worker。
+
+7. TG 私聊 Bot 发 /start。首次 RSS 成功抓取作为基线，不轰炸旧帖。/status 检查两源的 HTTP 状态和最近成功时间；403/429/503 会退避至少五分钟，不尝试过盾。Cron 配置可能需要几分钟传播。
+
+## TG 命令
 
 | 命令 | 功能 |
-| --- | --- |
-| `/add ns 家宽` | 添加 NS 关键词 |
-| `/remove ns 家宽` | 移除关键词 |
-| `/list` / `/list ns` | 查看全部或指定论坛规则 |
-| `/category ns 交易` | 订阅板块 |
-| `/uncategory ns 交易` | 取消板块订阅 |
-| `/categories l` | 查看观察到的板块名称 |
-| `/giveaway l on` / `/giveaway l off` | 抽奖专用匹配开关 |
-| `/addregex ns AT&T\|Verizon` | 正则匹配 |
-| `/removeregex ns AT&T\|Verizon` | 删除正则 |
-| `/author ns 用户名` / `/unauthor ns 用户名` | 订阅 / 取消作者 |
-| `/exclude ns 求购` / `/unexclude ns 求购` | 增删屏蔽词 |
-| `/pause ns` / `/resume ns` | 暂停 / 恢复新提醒 |
-| `/reset ns confirm` | 丢弃该论坛的 Chat 自定义设置，恢复配置文件规则 |
-| `/retryfailed ns confirm` | 修复投递问题后，重试死信 |
-| `/status` | 查看来源覆盖、当前/历史命中与发送队列统计 |
+|---|---|
+| `/start` | 帮助 + 常用菜单按钮 |
+| `/add ns 家宽` / `/remove ns 家宽` | 增删关键词 |
+| `/category ns 交易` / `/uncategory ns 交易` | 增删分区 |
+| `/categories l` | 已观察到的分区 |
+| `/addregex ns AT&T\|Verizon` / `/removeregex ns AT&T\|Verizon` | 正则规则 |
+| `/and ns category:交易 & kw:AT&T` | 添加跨字段组合条件 |
+| `/unand ns category:交易 & kw:AT&T` | 删除组合 |
+| `/author l 用户名` / `/unauthor l 用户名` | 增删作者 |
+| `/exclude ns 求购` / `/unexclude ns 求购` | 屏蔽词 |
+| `/giveaway l on` / `/giveaway l off` | 抽奖开关 |
+| `/pause ns` / `/resume ns` | 暂停/恢复新提醒 |
+| `/list` / `/list l` | 查看规则 |
+| `/history ns` | 最近 10 条帖子、匹配原因及投递结果 |
+| `/status` | 数据源和发送统计 |
+| `/reset ns confirm` | 恢复某论坛默认规则 |
+| `/retryfailed ns confirm` | 人工重试死信 |
 
-论坛参数为 `ns` 或 `l`（Linux.do）。所有命令仅接受配置的正数 CHAT_ID 对应的私人聊天发出的本人消息；其他用户和群组无法修改规则。无需 webhook、域名或入站端口。一个 Token 只运行一个轮询实例。
+论坛参数 ns 或 l。普通关键词、正则、分区、作者、抽奖及各条组合规则之间用 OR，屏蔽词优先；一条组合规则内用 &（AND）。例如只想得到「交易区里的 AT&T」应移除独立 AT&T 关键词与交易区通配订阅，保留组合规则。新规则仅影响之后的新帖子；不重扫历史。
+默认 ATT/ISP/DMIT 用 JS 词边界（ASCII），避免 attack、display 等误报。推送带直达原帖按钮。SQLite 和 D1 版数据独立，暂不提供自动迁移。
 
-初始规则来自 config.toml；Bot 修改后的论坛规则保存在 SQLite，重启后优先读取已保存的该论坛规则。修改后新收到的帖子立即按新规则处理；不是重扫历史，已发送通知不会撤回。关闭抽奖专用规则不会覆盖普通关键词匹配（例如你主动订阅了“抽奖”）。暂停只影响新匹配事件，已有待发队列可能仍会发送。
+## 可靠性与容量
 
-版本升级：保留 Compose state 卷，拉取代码后执行 `docker compose up -d --build`；不要执行 `docker compose down -v`，否则会删除订阅数据库和登录 session。
+- 每分钟单独请求各 RSS，条件请求 ETag/Last-Modified；两源独立退避。源的历史窗口有限、受限内容可能无法获取。
+- 独占 Cron 租约、防重主键、首次基线。新帖和投递状态原子入库；每次最多发送 8 条，避免超过免费版 subrequest 限额。永久 4xx（408/429 除外）或者失败 12 次转为死信。
+- 若 Telegram 已接受发送但网络响应丢失，可能重复投递，不能保证 exactly once。
+- 每日清理 30 天前已送达或未命中的记录，保留待发及死信。若极端情况下 RSS 仍包含超过 30 天的旧话题，历史去重有滚动窗口限制。
+- 免费 D1 当前包含每日 10 万行写入、500 万行读取、总计 5 GB 存储；Workers 免费请求每日 10 万次，免费 Cron CPU 为 10 ms/次，具体请查看官方限额。每分钟两源约 1440 次 Cron/天，另计 webhook 和 D1；实际负载、解析耗时、全账号用量各不相同，请在 CF 面板观察错误和 CPU，用量不足时降低频率如 `*/2 * * * *` 或使用 main 的 Docker 版。没有自动开启付费。
+- Worker 使用的公开 RSS 必须在 Cloudflare 边缘验证可用性，Cloudflare 可能返回 403；不可把本机 HTTP 200 当作 Worker 已验证。
+- 公开 webhook 通过 Telegram secret header 鉴权；规则命令只允许配置的正数个人 CHAT_ID。没有 Web 管理入口、没有多用户系统。
 
-### 配置规则
+## 本地测试
 
-每个论坛单独配置：
-
-- keywords: 任意文字匹配，忽略英文大小写；regex: Python 正则表达式。
-- categories: 精确分区名称，与关键词为 OR；authors: 精确作者名；giveaways: 匹配抽奖等文字。
-- exclude: 任意排除词优先；默认不配置避免误伤。
-- 分类未知不会凭空推断；纯分区规则等待具有分类的数据补充。订阅源可能只给标签或无法给出真实分区，需在 stats 中查看分类样本后设置。
-- 仅处理拥有可识别原帖链接的消息；不会把任意 URL 当成论坛链接。
-- 调整规则仅对新收到或再次被源报告的帖子生效，不自动重扫整个历史库。短英文词默认使用 ASCII 词边界正则（兼容中文相邻，例如 ISP家宽）；手动添加的普通关键词仍为子串匹配。已有 SQLite 自定义规则不自动覆盖，可用 /reset ns confirm 恢复启动时加载的配置。
-
-## 无密钥预演
-
-先创建空 .env（`cp .env.example .env`）。开启 RSS 后：
 ```bash
-docker compose run --rm monitor run --dry-run --rss-only
+npm ci
+npm test
 ```
-另开终端：`docker compose run --rm monitor stats --dry-run`。这使用独立 dry.sqlite，不推送真实 TG 消息，也不改变生产的去重状态。首次 RSS 成功抓取建立基线；此后才处理新增帖子。若运行频道预演，也需要真实 Telegram 登录会话。
-
-离线测试（不使用任何密钥和网络；先安装 requirements.txt）：
-```bash
-python -m pip install -r requirements.txt
-python -m unittest discover -s tests -v
-```
-
-## 可靠性和边界
-
-- RSS 默认 90 秒、条件请求，遇 403/429/503 暂停后退避，不尝试绕过访问限制。Telegram 历史对账默认每 120 秒一批，从持久化游标续传；批次打满时 2 秒后继续补拉。RSS 的轻微 XML 解析警告若仍有有效条目则继续处理。各任务独立退避重启，TG 登录失败不会停止 RSS 和 Bot 命令。
-- 官方频道及 RSS 的覆盖范围/延迟不能由本程序保证。NS 频道通常只有标题；Linux.do 的受限分区、纯图片消息或源本身缺漏可能无法匹配。RSS 必须在实际 VPS 上验证可用性。
-- 断线时依靠频道历史恢复；无法保证被撤回的消息、被两个源同时遗漏的帖子或超出源历史的帖子都能恢复。
-- TG 发送成功后才标记 sent。网络超时发生在远端已接受消息但本地尚未收到确认时，可能出现极少数重复通知；Bot API 没有可用的幂等键。
-- 出现发送错误时队列退避；永久 HTTP 4xx（408/429 除外）或 12 次失败转为 dead 死信，由 /status 查看，修复问题后 /retryfailed ns confirm 可人工重试。消息按 UTF-16 长度截断且保留原帖直链。运行实例应只有一个，不要同时启动多个发送进程。
-- 程序不会自动发帖、回帖、签到或参与抽奖，仅提醒。
-- 个人 session 等于登录凭据，必须保护 Docker state 卷；.env 和 session 均排除在 Git 和镜像之外。只在自己信任的 VPS 上运行，不公开数据目录。日志避免输出带 token 的 URL。Docker 默认非 root，不需要任何入站端口。
-- SQLite 记录默认保留；历史命中为曾至少命中一次的非基线帖子数，与当前匹配数和实际发送数分别统计。旧数据库迁移时依据已保存的决策和投递记录恢复可知历史；早期已丢失的匹配记录不能重建。长期运行请定期备份、检查容量。无需 Redis。
+测试使用 Node 内置 node:sqlite 模拟 D1，通过真实 Worker handler 逻辑和模拟 HTTP，不需要用户密钥或联网运行。
