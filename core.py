@@ -59,6 +59,8 @@ class Rules:
             self.compiled[site] = [re.compile(x, re.I) for x in rule.get("regex", [])]
     def match(self, p):
         rule = self.rules.get(p["site"], {})
+        if rule.get("paused"):
+            return "", "paused"
         text = (p["title"] + "\n" + p["body"]).casefold()
         if any(s.casefold() in text for s in rule.get("exclude", []) if s):
             return "", "excluded"

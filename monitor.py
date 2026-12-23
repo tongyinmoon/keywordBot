@@ -9,6 +9,7 @@ import tomllib
 from pathlib import Path
 
 from core import Entry, Rules, Store, plain, topic
+from commands import CommandManager, command_loop
 
 log = logging.getLogger("forum-watch")
 FEEDS = {"NS": "https://rss.nodeseek.com/", "L": "https://linux.do/latest.rss"}
@@ -204,6 +205,7 @@ async def run(args, config):
     store = Store(DATA/("dry.sqlite" if args.dry_run else "watch.sqlite"),Rules(config["rules"]))
     if not args.dry_run and not all(os.getenv(k) for k in ("BOT_TOKEN","CHAT_ID")):
         raise ValueError("BOT_TOKEN and CHAT_ID are required")
+    manager = CommandManager(store)
     async with httpx.AsyncClient(timeout=20) as client:
         tasks = []
         if settings.get("rss",True):
@@ -215,6 +217,12 @@ async def run(args, config):
         if not tasks:
             raise ValueError("No enabled sources")
         tasks.append(send_loop(store,client,args.dry_run))
+        if not args.dry_run and settings.get("bot_commands",True):
+            try:
+                owner = int(os.environ["CHAT_ID"])
+            except ValueError:
+                owner = 0
+            tasks.append(command_loop(manager,client,os.environ["BOT_TOKEN"],owner))
         await asyncio.gather(*tasks)
 
 def main():

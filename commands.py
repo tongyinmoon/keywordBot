@@ -1,0 +1,218 @@
+"""Single-owner Telegram commands. Rule changes persist in SQLite."""
+import asyncio
+import copy
+import json
+import logging
+import re
+
+from core import Rules
+
+log = logging.getLogger(__name__)
+SITES = {"ns":"NS", "nodeseek":"NS", "l":"L", "ld":"L", "linux":"L", "linux.do":"L"}
+FIELDS = {
+    "add": ("keywords", True), "remove": ("keywords", False),
+    "addregex": ("regex", True), "removeregex": ("regex", False),
+    "category": ("categories", True), "uncategory": ("categories", False),
+    "author": ("authors", True), "unauthor": ("authors", False),
+    "exclude": ("exclude", True), "unexclude": ("exclude", False),
+}
+LABELS = {"keywords":"关键词", "regex":"正则", "categories":"分区", "authors":"作者", "exclude":"屏蔽词"}
+MENU = [
+    ("start","查看使用说明"),("help","命令帮助"),("add","添加关键词"),
+    ("remove","删除关键词"),("list","查看订阅规则"),("category","订阅分区"),
+    ("uncategory","取消分区订阅"),("categories","查看已知分区"),
+    ("giveaway","抽奖提醒开关"),("addregex","添加正则"),
+    ("removeregex","删除正则"),("author","关注作者"),("unauthor","取消作者关注"),
+    ("exclude","添加屏蔽词"),("unexclude","取消屏蔽词"),
+    ("pause","暂停论坛提醒"),("resume","恢复论坛提醒"),("status","查看运行状态"),
+]
+HELP = """🤖 ForumWatch 命令
+论坛代码：ns = NodeSeek；l = Linux.do
+
+/add ns 家宽 — 添加关键词
+/remove ns 家宽 — 删除关键词
+/list ns — 查看 NS 订阅（不填则查看两个论坛）
+/category ns 交易 — 订阅整个分区
+/uncategory ns 交易 — 取消分区订阅
+/categories ns — 查看可用分区（L 站来自已接收 RSS）
+/giveaway l on — 开启抽奖提醒；off 关闭抽奖专用规则
+/addregex ns AT&T|Verizon — 添加正则
+/removeregex ns AT&T|Verizon — 删除正则
+/author ns 用户名 — 关注作者
+/unauthor ns 用户名 — 取消作者关注
+/exclude ns 求购 — 屏蔽词
+/unexclude ns 求购 — 移除屏蔽词
+/pause ns — 暂停新提醒
+/resume ns — 恢复新提醒
+/status — 查看接收、匹配和发送状态
+/help — 查看帮助
+
+规则即时生效，重启仍保留；已进入发送队列的提醒不撤回。"""
+
+NS_CATEGORIES = ("日常","技术","情报","测评","交易","拼车","推广","生活","Dev","贴图","曝光","沙盒")
+
+def owner_message(update, owner_id):
+    """Only accept direct commands from the configured private-chat owner."""
+    message = update.get("message") or {}
+    chat = message.get("chat") or {}
+    sender = message.get("from") or {}
+    if (owner_id > 0 and chat.get("type") == "private" and
+        chat.get("id") == owner_id and sender.get("id") == owner_id and
+        not sender.get("is_bot") and isinstance(message.get("text"), str)):
+        return message["text"]
+    return None
+
+class CommandManager:
+    def __init__(self, store):
+        self.store = store
+        self.rules = copy.deepcopy(store.rules.rules)
+        for site in ("NS","L"):
+            saved = store.get("rules:"+site)
+            if saved is not None:
+                self.rules[site] = json.loads(saved)
+        store.rules = Rules(self.rules)
+
+    def save(self, site, new):
+        # Compile regex before committing; on invalid input preserve old rules.
+        candidate = copy.deepcopy(self.rules)
+        candidate[site] = new
+        compiled = Rules(candidate)
+        self.store.set("rules:"+site, json.dumps(new,ensure_ascii=False))
+        self.rules = candidate
+        self.store.rules = compiled
+
+    def show(self, site):
+        r = self.rules.get(site,{})
+        lines = [f"[{site}] {'⏸ 暂停' if r.get('paused') else '✅ 运行'}"]
+        for field,label in LABELS.items():
+            values = r.get(field,[])
+            lines.append(label + "：" + ("、".join(values) if values else "无"))
+        lines.append("抽奖：" + ("开启" if r.get("giveaways") else "关闭"))
+        return "\n".join(lines)
+
+    def status(self):
+        counts = self.store.db.execute("""SELECT site,count(*) total,
+             sum(tg) tg,sum(rss) rss,sum(tg=1 AND rss=1) both,
+             sum(decision='matched') matched FROM posts GROUP BY site""").fetchall()
+        q = self.store.db.execute("SELECT state,count(*) n FROM outbox GROUP BY state").fetchall()
+        lines = ["📊 ForumWatch 状态（累计）"]
+        for row in counts:
+            lines.append(f"{row['site']}：接收 {row['total']}，TG {row['tg']}，RSS {row['rss']}，双源 {row['both']}，匹配 {row['matched']}")
+        if not counts: lines.append("尚未接收到帖子")
+        lines.append("队列：" + ("，".join(f"{r['state']}={r['n']}" for r in q) if q else "空"))
+        return "\n".join(lines)
+
+    def handle(self, text):
+        parts = text.strip().split(maxsplit=2)
+        if not parts or not parts[0].startswith("/"):
+            return None
+        cmd = parts[0][1:].split("@",1)[0].lower()
+        if cmd in ("start","help"):
+            return HELP
+        if cmd == "status":
+            return self.status()
+        if cmd == "list" and len(parts)==1:
+            return self.show("NS")+"\n\n"+self.show("L")
+        site = SITES.get(parts[1].casefold()) if len(parts)>=2 else None
+        if site is None:
+            return "请指定论坛 ns 或 l。发送 /help 查看命令。"
+        if cmd=="list":
+            return self.show(site)
+        if cmd=="categories":
+            known = [r[0] for r in self.store.db.execute(
+                "SELECT DISTINCT category FROM posts WHERE site=? AND category<>'' ORDER BY category",(site,))]
+            if site=="NS": known = list(dict.fromkeys(NS_CATEGORIES+tuple(known)))
+            return f"[{site}] 已知分区：\n"+("、".join(known) if known else "暂未收到带分类的 RSS 帖子")
+        new=copy.deepcopy(self.rules.get(site,{}))
+        if cmd in ("pause","resume"):
+            new["paused"] = cmd=="pause"
+            self.save(site,new)
+            return f"[{site}] 已{'暂停' if new['paused'] else '恢复'}新提醒。"
+        val = parts[2].strip() if len(parts)==3 else ""
+        if cmd=="giveaway":
+            if val.casefold() not in ("on","off"):
+                return "用法：/giveaway ns on 或 /giveaway ns off"
+            new["giveaways"]=val.casefold()=="on"
+            self.save(site,new)
+            return f"[{site}] 抽奖专用规则已{'开启' if new['giveaways'] else '关闭'}。"
+        if cmd not in FIELDS:
+            return "未知命令，发送 /help 查看。"
+        field, add = FIELDS[cmd]
+        if not val or len(val)>200:
+            return "请输入 1–200 字符的规则。"
+        if field=="regex" and add:
+            try: re.compile(val,re.I)
+            except re.error: return "正则表达式无效，原规则未修改。"
+        values=list(new.get(field,[]))
+        existing=next((x for x in values if (x==val if field=="regex" else x.casefold()==val.casefold())),None)
+        if add:
+            if existing is not None: return f"[{site}] {LABELS[field]}已存在：{existing}"
+            if len(values)>=100: return "该类规则已达到 100 条上限。"
+            values.append(val)
+        else:
+            if existing is None: return f"[{site}] 没有找到该{LABELS[field]}。"
+            values.remove(existing)
+        new[field]=values
+        self.save(site,new)
+        return f"[{site}] 已{'添加' if add else '删除'}{LABELS[field]}：{val}"
+
+async def api(client, token, method, payload, timeout=40):
+    return await client.post(f"https://api.telegram.org/bot{token}/{method}",json=payload,timeout=timeout)
+
+async def reply(client, token, owner, text):
+    # UTF-16-safe upper bound even for emoji; sequential replies.
+    for i in range(0,len(text),1500):
+        chunk=text[i:i+1500]
+        for _ in range(3):
+            r=await api(client,token,"sendMessage",{"chat_id":owner,"text":chunk})
+            if r.is_success and r.json().get("ok"): break
+            if r.status_code==429:
+                await asyncio.sleep(max(1,int(r.json().get("parameters",{}).get("retry_after",1))))
+                continue
+            log.warning("Command reply failed HTTP %s",r.status_code)
+            break
+        await asyncio.sleep(1.1)
+
+async def command_loop(manager,client,token,owner_id):
+    if owner_id<=0:
+        log.warning("Bot commands disabled: CHAT_ID must be a positive private user ID")
+        return
+    key="bot:offset:"+token.split(":",1)[0]
+    offset=int(manager.store.get(key,"0"))
+    try:
+        r=await api(client,token,"setMyCommands",{
+            "scope":{"type":"chat","chat_id":owner_id},
+            "commands":[{"command":c,"description":d} for c,d in MENU]})
+        if not r.is_success: log.warning("Command menu registration HTTP %s",r.status_code)
+    except Exception as e:
+        log.warning("Menu registration failed: %s",type(e).__name__)
+    delay=2
+    while True:
+        try:
+            r=await api(client,token,"getUpdates",{"offset":offset,"timeout":25,"allowed_updates":["message"]})
+            if r.status_code==409:
+                log.warning("Bot commands conflict: remove webhook or other polling instance")
+                await asyncio.sleep(60)
+                continue
+            if r.status_code==429:
+                await asyncio.sleep(max(1,int(r.json().get("parameters",{}).get("retry_after",5))))
+                continue
+            r.raise_for_status()
+            payload=r.json()
+            if not payload.get("ok"):
+                raise RuntimeError("getUpdates rejected")
+            for upd in payload.get("result",[]):
+                next_offset=int(upd["update_id"])+1
+                text=owner_message(upd,owner_id)
+                if text is not None:
+                    response=manager.handle(text)
+                    if response: await reply(client,token,owner_id,response)
+                # Changes are persisted before acknowledgment. Add/remove/set commands are
+                # idempotent, so a replay after a network error won't duplicate a rule.
+                offset=max(offset,next_offset)
+                manager.store.set(key,offset)
+            delay=2
+        except Exception as e:
+            log.warning("Bot command poll failed: %s",type(e).__name__)
+            await asyncio.sleep(delay)
+            delay=min(60,delay*2)

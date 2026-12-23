@@ -1,6 +1,7 @@
 [monitor]
 rss = true
 telegram = true
+bot_commands = true
 rss_interval = 90
 reconcile_interval = 120
 history_limit = 500

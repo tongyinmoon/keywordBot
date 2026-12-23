@@ -20,6 +20,32 @@
 8. `docker compose logs -f monitor`
 9. `docker compose exec monitor python monitor.py stats` 查看最近 80 条已接收的帖子、数据源、匹配原因和推送结果。关闭或编辑配置后用 `docker compose restart monitor`。
 
+### 在 Telegram 直接管理订阅（推荐）
+
+启动服务后向自己的 Bot 发送 `/start` 或 `/help`，可通过命令菜单管理，不需要 SSH 登录 VPS。
+
+| 命令 | 功能 |
+| --- | --- |
+| `/add ns 家宽` | 添加 NS 关键词 |
+| `/remove ns 家宽` | 移除关键词 |
+| `/list` / `/list ns` | 查看全部或指定论坛规则 |
+| `/category ns 交易` | 订阅板块 |
+| `/uncategory ns 交易` | 取消板块订阅 |
+| `/categories l` | 查看观察到的板块名称 |
+| `/giveaway l on` / `/giveaway l off` | 抽奖专用匹配开关 |
+| `/addregex ns AT&T\|Verizon` | 正则匹配 |
+| `/removeregex ns AT&T\|Verizon` | 删除正则 |
+| `/author ns 用户名` / `/unauthor ns 用户名` | 订阅 / 取消作者 |
+| `/exclude ns 求购` / `/unexclude ns 求购` | 增删屏蔽词 |
+| `/pause ns` / `/resume ns` | 暂停 / 恢复新提醒 |
+| `/status` | 查看来源覆盖、匹配与推送队列统计 |
+
+论坛参数为 `ns` 或 `l`（Linux.do）。所有命令仅接受配置的正数 CHAT_ID 对应的私人聊天发出的本人消息；其他用户和群组无法修改规则。无需 webhook、域名或入站端口。一个 Token 只运行一个轮询实例。
+
+初始规则来自 config.toml；Bot 修改后的论坛规则保存在 SQLite，重启后优先读取已保存的该论坛规则。修改后新收到的帖子立即按新规则处理；不是重扫历史，已发送通知不会撤回。关闭抽奖专用规则不会覆盖普通关键词匹配（例如你主动订阅了“抽奖”）。暂停只影响新匹配事件，已有待发队列可能仍会发送。
+
+版本升级：保留 Compose state 卷，拉取代码后执行 `docker compose up -d --build`；不要执行 `docker compose down -v`，否则会删除订阅数据库和登录 session。
+
 ### 配置规则
 
 每个论坛单独配置：
