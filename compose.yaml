@@ -4,7 +4,9 @@ services:
     env_file: .env
     volumes:
       - state:/app/data
-      - ./config.toml:/app/config.toml:ro
+      - ./config:/app/config:ro
+    environment:
+      CONFIG_PATH: /app/config/config.toml
     restart: unless-stopped
     init: true
     cap_drop: [ALL]

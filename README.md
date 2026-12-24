@@ -1,99 +1,115 @@
-# ForumWatch
+# keywordBot / ForumWatch v2
 
-轻量自用 NodeSeek / Linux.do 新帖通知服务。Python + SQLite，支持两个独立公开数据源和 Telegram Bot 推送。不登录论坛、不请求主帖页面、不处理验证码。
+轻量自用的通用公开消息监控器。Python + SQLite，个人 Telegram 会话负责监听，Bot 负责通知，同时支持任意公开 RSS/Atom。原有 NodeSeek/Linux.do 双源去重、待发送队列、重试、断线补拉继续保留。
 
-- Telegram 频道长连接优先：`@nodeseekc`、`@linux_do_channel`。
-- RSS 补充标题/摘要/分类：`https://rss.nodeseek.com/`、`https://linux.do/latest.rss`。
-- 以论坛 + topic ID 去重，RSS 新增正文能再次触发规则；源是否出现、过滤原因、发送状态可审计。
-- SQLite 持久化待发送队列、自动重试、断线历史补拉、首次启动不批量推送旧帖。
-- 单独的 RSS-only 模式，不需要个人 Telegram session。
+## 新功能
 
-## 快速部署（Docker Compose）
+- **跟随订阅（默认）**：定期同步你已经加入的公开 Telegram 频道与公开超级群组。自行订阅/退出频道，不需要修改程序或重启容器。
+- **白名单**：只监听自己已加入、且列在配置里的公开频道/群组。黑名单优先，支持公开用户名、`https://t.me/username`、`sources` 显示的数字频道 ID。
+- 普通 Telegram 文本/媒体说明文字也可命中规则，不再要求出现 NodeSeek/Linux.do 原帖链接。链接直接指向原 Telegram 公开消息。
+- 任意公开 RSS/Atom 订阅源、默认规则和每个来源独立覆盖规则。配置修改自动读取，错误配置保留上一次有效版本。
+- 通用 Telegram 消息按频道 ID + 消息 ID 去重，RSS 按来源 + GUID/链接去重；内置 NS/L 帖子仍按论坛 + topic ID 合并 TG 和 RSS。
+- 默认每 60 秒同步 Telegram 订阅；新加入或重新启用的频道从同步时最新消息建立游标，不会群发历史通知。已启用的来源依旧断线补拉、持久去重。
+
+## 从 v1 升级（保留原有会话和通知历史）
+
+1. 先备份旧项目文件、`.env`、旧 `config.toml` 和 Docker 的 `state` 数据卷。**不要运行 `docker compose down -v`**。
+2. 把新版项目文件覆盖到原来用来执行 Docker Compose 的项目目录，保留原来的 `.env` 和同一个 Compose 项目名。不要重新创建新项目的同名数据卷来代替旧卷。
+3. 合并原 config.toml 中你自行设置的关键词/规则到新版 **`config/config.toml`**。配置文件现在位于一个只读挂载的目录中，支持编辑器原子保存；旧根目录的 config.toml 不再是 Docker 的配置来源。
+4. 新版预设为 `mode = "follow"` 和 `include_groups = true`。如果不希望一开始监控所有公开订阅，将 mode 改为 `whitelist` 或先填写 blacklist。
+5. 在原目录运行：
+
+```bash
+docker compose up -d --build
+docker compose logs -f monitor
+```
+
+已有有效的个人 Telegram session 和 Bot 配置通常可直接沿用，不必重新登录。如果 session 已失效，按首次部署步骤重新登录。旧数据库结构和 NS/L 游标无需迁移。
+
+## 首次部署
 
 1. `cp .env.example .env && chmod 600 .env`。
-2. 用 @BotFather 建立自己的 Bot，发 `/start` 给它，在本机通过 Bot API 的 getUpdates 查找自己的 chat.id。将 BOT_TOKEN 和 CHAT_ID 写入 .env。不要把 token 贴给别人或写进 Git。
-3. 若开启频道监听，向 https://my.telegram.org 申请 API_ID、API_HASH，写入 .env；使用自有 Telegram 账号先订阅两个公开频道。
-4. 编辑 config.toml。
+2. 用 @BotFather 建 Bot；向自己的 Bot 发 /start，再在自己的设备上通过 Bot API 的 getUpdates 查找自己的 chat.id。将 BOT_TOKEN 和 CHAT_ID 写入 .env。不要把 token 贴给别人或写进 Git。
+3. 若开启 Telegram 监听，向 https://my.telegram.org 申请 API_ID、API_HASH，写入 .env；使用自己的 Telegram 账号订阅希望监控的公开频道/群组。程序不会自动加入。
+4. 编辑 `config/config.toml`。
 5. `docker compose build`
-6. 频道模式首次运行 `docker compose run --rm monitor login`，**在自己的终端**输入 Telegram 手机号、验证码及可能的两步验证密码。如果只想使用 RSS，把 config.toml 的 telegram 改为 false，跳过这一步。
+6. 首次执行 `docker compose run --rm monitor login`，在自己的终端输入手机号、验证码及可能的两步验证密码。如果只使用 RSS，配置 `monitor.telegram = false`，跳过这一步。
 7. `docker compose up -d`
 8. `docker compose logs -f monitor`
-9. `docker compose exec monitor python monitor.py stats` 查看最近 80 条已接收的帖子、数据源、匹配原因和推送结果。关闭或编辑配置后用 `docker compose restart monitor`。
 
-### 在 Telegram 直接管理订阅（推荐）
+查看当前已经同步到运行实例的来源和近期处理情况：
 
-启动服务后向自己的 Bot 发送 `/start` 或 `/help`，可通过命令菜单管理，不需要 SSH 登录 VPS。
-
-| 命令 | 功能 |
-| --- | --- |
-| `/add ns 家宽` | 添加 NS 关键词 |
-| `/remove ns 家宽` | 移除关键词 |
-| `/list` / `/list ns` | 查看全部或指定论坛规则 |
-| `/category ns 交易` | 订阅板块 |
-| `/uncategory ns 交易` | 取消板块订阅 |
-| `/categories l` | 查看观察到的板块名称 |
-| `/giveaway l on` / `/giveaway l off` | 抽奖专用匹配开关 |
-| `/addregex ns AT&T\|Verizon` | 正则匹配 |
-| `/removeregex ns AT&T\|Verizon` | 删除正则 |
-| `/author ns 用户名` / `/unauthor ns 用户名` | 订阅 / 取消作者 |
-| `/exclude ns 求购` / `/unexclude ns 求购` | 增删屏蔽词 |
-| `/and ns category:交易 & kw:AT&T` | 添加 AND 组合规则（两侧留空格的 ` & ` 分隔） |
-| `/unand ns category:交易 & kw:AT&T` | 删除组合规则 |
-| `/off ns kw:家宽` / `/on ns kw:家宽` | 单条规则暂停/恢复 |
-| `/history ns` / `/history ns matched` | 最近 10 帖 / 最近 10 条曾命中帖子 |
-| `/pause ns` / `/resume ns` | 暂停 / 恢复新提醒 |
-| `/reset ns confirm` | 丢弃该论坛的 Chat 自定义设置，恢复配置文件规则 |
-| `/retryfailed ns confirm` | 修复投递问题后，重试死信 |
-| `/mode` / `/mode rss` / `/mode dual` | 查看 / 即时切换 RSS-only 与 TG+RSS 双源 |
-| `/status` | 查看模式、来源覆盖、当前/历史命中与发送队列统计 |
-
-论坛参数为 `ns` 或 `l`（Linux.do）。所有命令仅接受配置的正数 CHAT_ID 对应的私人聊天发出的本人消息；其他用户和群组无法修改规则。无需 webhook、域名或入站端口。一个 Token 只运行一个轮询实例。
-
-初始规则来自 config.toml；Bot 修改后的论坛规则保存在 SQLite，重启后优先读取已保存的该论坛规则。修改后新收到的帖子立即按新规则处理；不是重扫历史，已发送通知不会撤回。关闭抽奖专用规则不会覆盖普通关键词匹配（例如你主动订阅了“抽奖”）。暂停只影响新匹配事件，已有待发队列可能仍会发送。
-
-发送 /start、/mode 或 /status 会显示常用 Telegram 键盘，包括「双源模式」「RSS 模式」。切换到 RSS-only 会真实取消 MTProto 监听并断开连接；保留已有 session、历史游标和待发队列，切回双源后按游标补拉，正常去重。首次启用双源仍需要填写 API_ID / API_HASH，并在自己的 VPS 上执行 docker compose run --rm monitor login。如果没有设置过账号凭据，要先更新 .env 并重新创建容器（docker compose up -d），之后完成登录。未授权或连接失败时状态会提示，RSS 与 Bot 继续运行。模式写入 SQLite，重启后优先使用已保存的模式；config.toml 的 telegram 用于首次默认模式，--rss-only 或 rss=false 显式启动参数会锁定模式。
-
-版本升级：保留 Compose state 卷，拉取代码后执行 `docker compose up -d --build`；不要执行 `docker compose down -v`，否则会删除订阅数据库和登录 session。
-
-### 配置规则
-
-每个论坛单独配置：
-
-- keywords: 任意文字匹配，忽略英文大小写；regex: Python 正则表达式。
-- categories: 精确分区名称，与关键词为 OR；authors: 精确作者名；giveaways: 匹配抽奖等文字。
-- exclude: 任意排除词优先；默认不配置避免误伤。
-- 分类未知不会凭空推断；纯分区规则等待具有分类的数据补充。订阅源可能只给标签或无法给出真实分区，需在 stats 中查看分类样本后设置。
-- 仅处理拥有可识别原帖链接的消息；不会把任意 URL 当成论坛链接。
-- 调整规则仅对新收到或再次被源报告的帖子生效，不自动重扫整个历史库。短英文词默认使用 ASCII 词边界正则（兼容中文相邻，例如 ISP家宽）；手动添加的普通关键词仍为子串匹配。已有 SQLite 自定义规则不自动覆盖，可用 /reset ns confirm 恢复启动时加载的配置。
-
-## 无密钥预演
-
-先创建空 .env（`cp .env.example .env`）。开启 RSS 后：
 ```bash
-docker compose run --rm monitor run --dry-run --rss-only
+docker compose exec monitor python monitor.py sources
+docker compose exec monitor python monitor.py stats
 ```
-另开终端：`docker compose run --rm monitor stats --dry-run`。这使用独立 dry.sqlite，不推送真实 TG 消息，也不改变生产的去重状态。首次 RSS 成功抓取建立基线；此后才处理新增帖子。若运行频道预演，也需要真实 Telegram 登录会话。
 
-离线测试（不使用任何密钥和网络；先安装 requirements.txt）：
+## 配置说明
+
+编辑 `config/config.toml`。示例：
+
+```toml
+[telegram]
+mode = "follow"                # follow 或 whitelist
+include_groups = true          # false = 只监听公开广播频道
+allowlist = ["nodeseekc", "linux_do_channel"]
+blacklist = ["@examplechannel"]
+sync_interval = 60
+reconcile_batch = 10
+
+[feeds]
+NS = "https://rss.nodeseek.com/"
+L = "https://linux.do/latest.rss"
+LET = "https://lowendtalk.com/categories/offers/feed.rss"
+
+[rules.default]
+keywords = ["VPS", "hosting", "restock", "补货", "优惠"]
+exclude = ["expired"]
+regex = []
+giveaways = false
+
+[rules."tg:examplechannel"]
+keywords = ["VPS", "restock"]
+
+[rules."rss:let"]
+keywords = ["VPS", "KVM", "offer"]
+```
+
+- `mode = "follow"` 时 allowlist 不限制来源；`whitelist` 时才限制为名单与实际订阅的交集。blacklist 两种模式都生效。公开超级群组必须开启 include_groups。无需把通知 Bot 加入商家频道。
+- Telegram 来源名单只会读取拥有公开用户名、账号已加入的公开频道/超级群组。私聊、Bot 对话、无公开用户名的私有群组/频道均不会纳入，程序不会尝试入群或搜集非公开消息。
+- RSS 的名字保持稳定，NS/L 用于原来的论坛双源。自定义例如 LET、论坛名，规则键使用 `rss:let`（小写）。
+- 默认规则 `rules.default` 会被继承，每个来源可以按字段覆盖。内置论坛使用原 `rules.NS`、`rules.L`；Telegram 可额外使用 `rules."tg:username"` 或 `rules."tg:数字ID"`。优先级：默认 → 原论坛（如适用）→ 频道 ID → 频道用户名。注意：NS/L 的 RSS 仍按论坛规则处理。
+- keywords: 任意文字匹配（忽略英文大小写）；regex: Python 正则表达式；categories: 精确分区名称；authors: 精确作者名（仅有公开源提供时）；giveaways: 匹配抽奖等文字；exclude: 排除词优先。
+- 规则、白/黑名单、RSS 列表自动热更新，通常约 10–70 秒内生效。同步耗时、Telegram 限流和网络异常可能增加延迟。**如果在启动前把 Telegram 总开关关闭，之后想开启需要重启。**
+- 新规则只适用于后续收到或再次由来源报告的内容，不重扫全部历史。已经排队的通知不会因修改名单而自动撤消。
+- 通用消息只处理文字/媒体说明，图片 OCR、视频内容识别、Discord 和全网 Telegram 搜索不在本版范围内。
+
+## 无密钥预演与测试
+
+```bash
+# 仅 RSS，不发送真实通知；使用独立 dry.sqlite
+docker compose run --rm monitor run --dry-run --rss-only
+# 另一个终端查看
+docker compose run --rm monitor stats --dry-run
+docker compose run --rm monitor sources --dry-run
+```
+
+本地离线测试：
+
 ```bash
 python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
+测试使用模拟 Telegram 客户端、HTTP MockTransport 和临时 SQLite，无需实际账号、密钥或外部网络。真实 Telegram 连接、RSS 可用性、Docker 镜像构建、Telegram 推送均需要部署者在自己的环境验证。
+
 ## 可靠性和边界
 
-- RSS 默认 90 秒、条件请求，遇 403/429/503 暂停后退避，不尝试绕过访问限制。Telegram 历史对账默认每 120 秒一批，从持久化游标续传；批次打满时 2 秒后继续补拉。RSS 的轻微 XML 解析警告若仍有有效条目则继续处理。各任务独立退避重启，TG 登录失败不会停止 RSS 和 Bot 命令。
-- 官方频道及 RSS 的覆盖范围/延迟不能由本程序保证。NS 频道通常只有标题；Linux.do 的受限分区、纯图片消息或源本身缺漏可能无法匹配。RSS 必须在实际 VPS 上验证可用性。
-- 断线时依靠频道历史恢复；无法保证被撤回的消息、被两个源同时遗漏的帖子或超出源历史的帖子都能恢复。
-- TG 发送成功后才标记 sent。网络超时发生在远端已接受消息但本地尚未收到确认时，可能出现极少数重复通知；Bot API 没有可用的幂等键。
-- 出现发送错误时队列退避；永久 HTTP 4xx（408/429 除外）或 12 次失败转为 dead 死信，由 /status 查看，修复问题后 /retryfailed ns confirm 可人工重试。消息按 UTF-16 长度截断且保留原帖直链。运行实例应只有一个，不要同时启动多个发送进程。
-- 程序不会自动发帖、回帖、签到或参与抽奖，仅提醒。
-- 个人 session 等于登录凭据，必须保护 Docker state 卷；.env 和 session 均排除在 Git 和镜像之外。只在自己信任的 VPS 上运行，不公开数据目录。日志避免输出带 token 的 URL。Docker 默认非 root，不需要任何入站端口。
-- SQLite 记录默认保留；历史命中为曾至少命中一次的非基线帖子数，与当前匹配数和实际发送数分别统计。旧数据库迁移时依据已保存的决策和投递记录恢复可知历史；早期已丢失的匹配记录不能重建。长期运行请定期备份、检查容量。无需 Redis。
-
-### P0 规则与健康告警
-
-- `/and ns category:交易 & kw:AT&T` 仅在两个条件同时满足时匹配这一条组合。条件支持普通词、`kw:`、`category:`、`author:`；分隔符必须是两侧有空格的 ` & `（AT&T 不拆开）。其他正向规则仍独立 OR 匹配；要仅接收组合结果，请关闭其他正向规则，包含默认关键词、正则及抽奖开关。
-- `/off ns kw:家宽` 暂停已存在的单条规则，`/on ns kw:家宽` 恢复。类型可为 kw、regex、category、author、exclude、and；`/list` 用 ⏸ 标示已暂停规则。删除后重新添加默认启用；不重扫历史。
-- `/history ns` 查看最近十帖，`/history ns matched` 仅看曾命中的帖子；包含判定、最近已知命中原因及投递状态、原帖直链。老数据库自动迁移，可恢复已有原因，而旧版已丢失的原因不可重建。
-- 各 RSS / TG 历史对账源连续失败三次后生成一次持久化故障通知；恢复后通知一次。故障期间退避不变，查 `/status` 看最近成功和失败次数。主动关闭 TG 不算失败；故障告警仍依赖 Telegram Bot API 正常可用，整体进程或网络中断不能保证即时送达。健康告警发送失败可用 `/retryfailed health confirm` 重试。
+- 保留每个已启用频道的持久游标。实时消息不推进历史补拉游标，断线后仍可恢复；不能保证恢复已撤回消息、服务端超过可访问历史的内容。新订阅在首次发现前发布的内容不回溯。
+- 历史对账默认每 120 秒分批（每次最多 10 个频道），按轮转方式恢复；大量频道的全量补拉会变慢。Telegram FloodWait 按服务端要求等待，RSS 遇 403/429/503 退避，不绕过访问限制。
+- 自定义源的 GUID 或链接变更可能形成新的记录。不同自定义来源之间不强行合并，避免误将不同消息视为同一条。
+- TG 发送成功才标记 sent；网络超时若远端已接收而本地没收到确认，极少数情况可能重复。运行实例应只有一个。
+- SQLite 默认保存公开匹配与未匹配文字记录、规则/游标及投递队列；长期运行请定期备份、检查容量。无需 Redis。
+- 程序不会自动发帖、回帖、签到、抽奖或加入群组，不会访问私聊或私人频道。
+- 个人 session 等于登录凭据。仅在自己信任的 VPS 运行，保护 .env 和 Docker state 卷；不要公开 data 或 log。Bot 通知目的地固定使用 CHAT_ID。Docker 非 root 且无需入站端口。
+- 如果只需要频道公告、不需要群聊，将 include_groups 设为 false，可明显减少消息量。
